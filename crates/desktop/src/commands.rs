@@ -1,0 +1,710 @@
+//! Tauri IPC commands and testable service functions wrapping `narratide-core`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use narratide_core::config::{
+    LlmProviderKind, ModelProfile, ProjectConfig, DEFAULT_CHAPTER_MAX_CHARS,
+    DEFAULT_CHAPTER_MIN_CHARS, MAX_CHAPTERS, MAX_CHAPTER_CHARS, RECOMMENDED_CHAPTERS,
+};
+use narratide_core::db::models::{
+    Chapter, Character, OverlapReport, PatchStatus, PlotThread, Project, RevisionPatch,
+};
+use narratide_core::db::Database;
+use narratide_core::events::EventBus;
+use narratide_core::export::{export_project, ExportFormat};
+use narratide_core::llm::{create_provider, ProviderHealth};
+use narratide_core::memory::budget::TokenEstimator;
+use narratide_core::pipeline::drafting::{draft_all_remaining, draft_chapter};
+use narratide_core::pipeline::overlap::{audit_project_overlaps, OverlapAuditOptions};
+use narratide_core::pipeline::proofread::{
+    proofread_all_chapters, proofread_chapter, ProofreadConfig,
+};
+use narratide_core::pipeline::synopsis::{
+    create_project_workspace, generate_synopsis, sync_synopsis_from_file,
+};
+use narratide_core::pipeline::treatment::{generate_treatments, import_treatment_yaml};
+use narratide_core::pipeline::PipelineContext;
+use narratide_core::prompt::PromptEngine;
+use narratide_core::storage::ProjectStorage;
+use serde::{Deserialize, Serialize};
+
+use crate::state::AppState;
+
+/// Default bounds and profile metadata exposed to the UI.
+#[derive(Debug, Clone, Serialize)]
+pub struct AppDefaultsDto {
+    pub default_min_chars: u32,
+    pub default_max_chars: u32,
+    pub max_chapter_chars: u32,
+    pub recommended_chapters: u32,
+    pub max_chapters: u32,
+    pub profiles: Vec<(&'static str, ModelProfile)>,
+}
+
+/// Summary card for a discovered project directory inside the workspace.
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceProjectItem {
+    pub project_dir: String,
+    pub slug: String,
+    pub title: String,
+    pub target_chapters: i64,
+    pub current_stage: String,
+    pub llm_model: String,
+}
+
+/// Payload submitted by the UI project creation wizard.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateProjectInput {
+    pub workspace_dir: String,
+    pub slug: String,
+    pub title: String,
+    pub topic_prompt: String,
+    pub system_prompt: String,
+    pub target_chapters: u32,
+    pub chapter_min_chars: u32,
+    pub chapter_max_chars: u32,
+    pub profile: String,
+    pub provider: LlmProviderKind,
+    pub base_url: String,
+    pub model: String,
+    pub context_limit: u32,
+}
+
+/// Complete project snapshot used to populate all desktop views.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectSnapshot {
+    pub project: Project,
+    pub characters: Vec<Character>,
+    pub chapters: Vec<Chapter>,
+    pub plot_threads: Vec<PlotThread>,
+    pub overlap_reports: Vec<OverlapReport>,
+    pub synopsis_file_text: String,
+    pub overlap_report_text: String,
+}
+
+/// Result returned after Stage 5A overlap auditing.
+#[derive(Debug, Clone, Serialize)]
+pub struct OverlapAuditDto {
+    pub reports_created: usize,
+    pub total_findings: usize,
+    pub foreign_script_hits: usize,
+    pub meta_artifact_hits: usize,
+    pub report_path: String,
+    pub report_text: String,
+}
+
+/// Side-by-side draft vs revised data and patch log for a single episode.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChapterDiffView {
+    pub chapter_number: i64,
+    pub title: String,
+    pub draft_content: String,
+    pub revised_content: String,
+    pub patches: Vec<RevisionPatch>,
+    pub diff_log_text: String,
+}
+
+#[tauri::command]
+pub fn get_app_defaults() -> AppDefaultsDto {
+    AppDefaultsDto {
+        default_min_chars: DEFAULT_CHAPTER_MIN_CHARS,
+        default_max_chars: DEFAULT_CHAPTER_MAX_CHARS,
+        max_chapter_chars: MAX_CHAPTER_CHARS,
+        recommended_chapters: RECOMMENDED_CHAPTERS,
+        max_chapters: MAX_CHAPTERS,
+        profiles: vec![
+            ("small", ModelProfile::small()),
+            ("medium", ModelProfile::medium_gemma4_31b()),
+            ("large", ModelProfile::large()),
+        ],
+    }
+}
+
+#[tauri::command]
+pub async fn check_llm_health(
+    provider: LlmProviderKind,
+    base_url: String,
+    api_key: Option<String>,
+) -> Result<ProviderHealth, String> {
+    let p = create_provider(provider, base_url, api_key).map_err(|e| e.to_string())?;
+    p.health_check().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_workspace_projects(
+    workspace_dir: String,
+) -> Result<Vec<WorkspaceProjectItem>, String> {
+    list_workspace_projects_inner(Path::new(&workspace_dir))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn create_project(input: CreateProjectInput) -> Result<String, String> {
+    create_project_inner(input).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_project_snapshot(project_dir: String) -> Result<ProjectSnapshot, String> {
+    get_project_snapshot_inner(Path::new(&project_dir))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn run_synopsis(
+    state: tauri::State<'_, AppState>,
+    project_dir: String,
+    api_key: Option<String>,
+) -> Result<Project, String> {
+    let (_guard, cancel) = state.begin_operation()?;
+    let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
+        .await
+        .map_err(|e| e.to_string())?;
+    let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)
+        .map_err(|e| e.to_string())?;
+    let ctx = PipelineContext {
+        db: &db,
+        storage: &storage,
+        provider: provider.as_ref(),
+        prompts: &prompts,
+        events: &state.events,
+    };
+    generate_synopsis(&ctx, project.id, cancel)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn save_and_sync_synopsis(
+    state: tauri::State<'_, AppState>,
+    project_dir: String,
+    synopsis_text: String,
+    api_key: Option<String>,
+) -> Result<bool, String> {
+    let (_guard, _cancel) = state.begin_operation()?;
+    let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
+        .await
+        .map_err(|e| e.to_string())?;
+    let syn_path = storage.root_dir().join("01_synopsis/synopsis.txt");
+    ProjectStorage::atomic_write_text(&syn_path, &synopsis_text).map_err(|e| e.to_string())?;
+
+    let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)
+        .map_err(|e| e.to_string())?;
+    let ctx = PipelineContext {
+        db: &db,
+        storage: &storage,
+        provider: provider.as_ref(),
+        prompts: &prompts,
+        events: &state.events,
+    };
+    sync_synopsis_from_file(&ctx, project.id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn run_treatments(
+    state: tauri::State<'_, AppState>,
+    project_dir: String,
+    api_key: Option<String>,
+) -> Result<Vec<Chapter>, String> {
+    let (_guard, _cancel) = state.begin_operation()?;
+    let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
+        .await
+        .map_err(|e| e.to_string())?;
+    let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)
+        .map_err(|e| e.to_string())?;
+    let ctx = PipelineContext {
+        db: &db,
+        storage: &storage,
+        provider: provider.as_ref(),
+        prompts: &prompts,
+        events: &state.events,
+    };
+    generate_treatments(&ctx, project.id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn import_yaml_treatment(
+    state: tauri::State<'_, AppState>,
+    project_dir: String,
+    yaml_content: String,
+) -> Result<Vec<Chapter>, String> {
+    let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
+        .await
+        .map_err(|e| e.to_string())?;
+    let provider = create_provider(project.llm_provider, &project.llm_base_url, None)
+        .map_err(|e| e.to_string())?;
+    let ctx = PipelineContext {
+        db: &db,
+        storage: &storage,
+        provider: provider.as_ref(),
+        prompts: &prompts,
+        events: &state.events,
+    };
+    import_treatment_yaml(&ctx, project.id, &yaml_content)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn run_draft(
+    state: tauri::State<'_, AppState>,
+    project_dir: String,
+    chapter_number: Option<i64>,
+    api_key: Option<String>,
+) -> Result<Vec<Chapter>, String> {
+    let (_guard, cancel) = state.begin_operation()?;
+    let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
+        .await
+        .map_err(|e| e.to_string())?;
+    let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)
+        .map_err(|e| e.to_string())?;
+    let ctx = PipelineContext {
+        db: &db,
+        storage: &storage,
+        provider: provider.as_ref(),
+        prompts: &prompts,
+        events: &state.events,
+    };
+    if let Some(ch) = chapter_number {
+        let one = draft_chapter(&ctx, project.id, ch, cancel)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(vec![one])
+    } else {
+        draft_all_remaining(&ctx, project.id, cancel)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+pub fn cancel_active_task(state: tauri::State<'_, AppState>) -> bool {
+    state.cancel_active()
+}
+
+#[tauri::command]
+pub async fn run_overlap_audit(
+    state: tauri::State<'_, AppState>,
+    project_dir: String,
+    mode: String,
+    window_size: usize,
+    use_llm: bool,
+    api_key: Option<String>,
+) -> Result<OverlapAuditDto, String> {
+    let (_guard, _cancel) = state.begin_operation()?;
+    let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
+        .await
+        .map_err(|e| e.to_string())?;
+    let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)
+        .map_err(|e| e.to_string())?;
+    let ctx = PipelineContext {
+        db: &db,
+        storage: &storage,
+        provider: provider.as_ref(),
+        prompts: &prompts,
+        events: &state.events,
+    };
+
+    let opts = OverlapAuditOptions {
+        run_batch_window: mode == "batch" || mode == "both",
+        run_slice_compare: mode == "slice" || mode == "both",
+        window_size: window_size.clamp(2, 3),
+        use_llm_semantic: use_llm,
+        ..Default::default()
+    };
+
+    let summary = audit_project_overlaps(&ctx, project.id, &opts)
+        .await
+        .map_err(|e| e.to_string())?;
+    let report_text = fs::read_to_string(&summary.report_path).unwrap_or_default();
+
+    Ok(OverlapAuditDto {
+        reports_created: summary.reports_created,
+        total_findings: summary.total_findings,
+        foreign_script_hits: summary.foreign_script_hits,
+        meta_artifact_hits: summary.meta_artifact_hits,
+        report_path: summary.report_path.display().to_string(),
+        report_text,
+    })
+}
+
+#[tauri::command]
+pub async fn run_proofread(
+    state: tauri::State<'_, AppState>,
+    project_dir: String,
+    chapter_number: Option<i64>,
+    min_retention: f64,
+    api_key: Option<String>,
+) -> Result<usize, String> {
+    let (_guard, _cancel) = state.begin_operation()?;
+    let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
+        .await
+        .map_err(|e| e.to_string())?;
+    let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)
+        .map_err(|e| e.to_string())?;
+    let ctx = PipelineContext {
+        db: &db,
+        storage: &storage,
+        provider: provider.as_ref(),
+        prompts: &prompts,
+        events: &state.events,
+    };
+    let cfg = ProofreadConfig {
+        min_retention_ratio: min_retention.clamp(0.4, 0.95),
+        ..Default::default()
+    };
+
+    if let Some(ch) = chapter_number {
+        proofread_chapter(&ctx, project.id, ch, &cfg)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(1)
+    } else {
+        let list = proofread_all_chapters(&ctx, project.id, &cfg)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(list.len())
+    }
+}
+
+#[tauri::command]
+pub async fn get_chapter_diff_view(
+    project_dir: String,
+    chapter_number: i64,
+) -> Result<ChapterDiffView, String> {
+    get_chapter_diff_view_inner(Path::new(&project_dir), chapter_number)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn override_revision_patch(
+    project_dir: String,
+    chapter_number: i64,
+    patch_id: i64,
+    apply: bool,
+) -> Result<ChapterDiffView, String> {
+    override_revision_patch_inner(Path::new(&project_dir), chapter_number, patch_id, apply)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn run_export(project_dir: String, format: String) -> Result<Vec<String>, String> {
+    run_export_inner(Path::new(&project_dir), &format)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// -----------------------------------------------------------------------------
+// Pure testable service implementations
+// -----------------------------------------------------------------------------
+
+pub(crate) async fn list_workspace_projects_inner(
+    workspace_dir: &Path,
+) -> anyhow::Result<Vec<WorkspaceProjectItem>> {
+    if !workspace_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut items = Vec::new();
+    for entry in fs::read_dir(workspace_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_dir() || !path.join("project.toml").is_file() {
+            continue;
+        }
+        let storage = ProjectStorage::new(&path);
+        if let Ok(cfg) = storage.read_project_toml() {
+            let db_path = storage.db_path();
+            let current_stage = if db_path.is_file() {
+                let db = Database::connect(&db_path).await?;
+                db.get_project_by_slug(&cfg.slug)
+                    .await
+                    .map(|p| format!("{:?}", p.current_stage))
+                    .unwrap_or_else(|_| "UNKNOWN".to_string())
+            } else {
+                "TOPIC_SETUP".to_string()
+            };
+            items.push(WorkspaceProjectItem {
+                project_dir: path.display().to_string(),
+                slug: cfg.slug,
+                title: cfg.title,
+                target_chapters: i64::from(cfg.target_chapters),
+                current_stage,
+                llm_model: cfg.llm_model,
+            });
+        }
+    }
+    items.sort_by(|a, b| a.slug.cmp(&b.slug));
+    Ok(items)
+}
+
+pub(crate) async fn create_project_inner(input: CreateProjectInput) -> anyhow::Result<String> {
+    let model_profile = match input.profile.as_str() {
+        "small" => ModelProfile::small(),
+        "large" => ModelProfile::large(),
+        _ => ModelProfile::medium_gemma4_31b(),
+    };
+    let config = ProjectConfig {
+        slug: input.slug.clone(),
+        title: input.title,
+        target_chapters: input.target_chapters,
+        chapter_min_chars: input.chapter_min_chars,
+        chapter_max_chars: input.chapter_max_chars,
+        llm_provider: input.provider,
+        llm_base_url: input.base_url,
+        llm_model: input.model,
+        context_limit: input.context_limit,
+        model_profile,
+    };
+    let project_dir = PathBuf::from(&input.workspace_dir).join(&input.slug);
+    let storage = ProjectStorage::new(&project_dir);
+    let db = Database::connect(&storage.db_path()).await?;
+    create_project_workspace(
+        &db,
+        &storage,
+        &config,
+        &input.topic_prompt,
+        &input.system_prompt,
+    )
+    .await?;
+    Ok(project_dir.display().to_string())
+}
+
+pub(crate) async fn get_project_snapshot_inner(
+    project_dir: &Path,
+) -> anyhow::Result<ProjectSnapshot> {
+    let (db, storage, project, _) = load_project_bundle(project_dir).await?;
+    let characters = db.list_characters(project.id).await?;
+    let chapters = db.list_chapters(project.id).await?;
+    let plot_threads = db.list_all_plot_threads(project.id).await?;
+    let overlap_reports = db.list_overlap_reports(project.id).await?;
+
+    let synopsis_file_text =
+        fs::read_to_string(storage.root_dir().join("01_synopsis/synopsis.txt")).unwrap_or_default();
+    let overlap_report_text =
+        fs::read_to_string(storage.root_dir().join("04_reviews/overlap_report.txt"))
+            .unwrap_or_default();
+
+    Ok(ProjectSnapshot {
+        project,
+        characters,
+        chapters,
+        plot_threads,
+        overlap_reports,
+        synopsis_file_text,
+        overlap_report_text,
+    })
+}
+
+pub(crate) async fn get_chapter_diff_view_inner(
+    project_dir: &Path,
+    chapter_number: i64,
+) -> anyhow::Result<ChapterDiffView> {
+    let (db, storage, project, _) = load_project_bundle(project_dir).await?;
+    let chapter = db.get_chapter(project.id, chapter_number).await?;
+    let patches = db.list_revision_patches(chapter.id).await?;
+    let diff_log_text = fs::read_to_string(
+        storage
+            .root_dir()
+            .join(format!("04_reviews/diffs/ep_{chapter_number:03}_diff.txt")),
+    )
+    .unwrap_or_default();
+
+    Ok(ChapterDiffView {
+        chapter_number: chapter.chapter_number,
+        title: chapter.title,
+        draft_content: chapter.draft_content,
+        revised_content: chapter.revised_content,
+        patches,
+        diff_log_text,
+    })
+}
+
+pub(crate) async fn override_revision_patch_inner(
+    project_dir: &Path,
+    chapter_number: i64,
+    patch_id: i64,
+    apply: bool,
+) -> anyhow::Result<ChapterDiffView> {
+    let (db, storage, project, _) = load_project_bundle(project_dir).await?;
+    let chapter = db.get_chapter(project.id, chapter_number).await?;
+    let patches = db.list_revision_patches(chapter.id).await?;
+    let patch = patches
+        .into_iter()
+        .find(|p| p.id == patch_id)
+        .ok_or_else(|| anyhow::anyhow!("patch id {patch_id} not found"))?;
+
+    if apply {
+        let base_text = if chapter.revised_content.trim().is_empty() {
+            &chapter.draft_content
+        } else {
+            &chapter.revised_content
+        };
+
+        let mut paragraphs: Vec<String> = base_text
+            .split("\n\n")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+
+        let p_idx = usize::try_from(patch.paragraph_index - 1)
+            .map_err(|_| anyhow::anyhow!("invalid paragraph_index"))?;
+        let para = paragraphs
+            .get_mut(p_idx)
+            .ok_or_else(|| anyhow::anyhow!("paragraph index out of range"))?;
+
+        if !para.contains(&patch.original_span) {
+            anyhow::bail!(
+                "original_span not found in paragraph {}",
+                patch.paragraph_index
+            );
+        }
+        *para = para.replacen(&patch.original_span, &patch.revised_span, 1);
+
+        let updated_text = paragraphs.join("\n\n");
+        let char_count = TokenEstimator::count_chars(&updated_text) as i64;
+        db.update_revision_patch_status(patch.id, PatchStatus::UserOverridden)
+            .await?;
+        db.save_chapter_revised(chapter.id, &updated_text, char_count, chapter.status)
+            .await?;
+        storage.write_revised(chapter_number as u32, &updated_text)?;
+    } else {
+        db.update_revision_patch_status(patch.id, PatchStatus::RejectedGuardrail)
+            .await?;
+    }
+
+    get_chapter_diff_view_inner(project_dir, chapter_number).await
+}
+
+pub(crate) async fn run_export_inner(
+    project_dir: &Path,
+    format: &str,
+) -> anyhow::Result<Vec<String>> {
+    let (db, storage, project, _) = load_project_bundle(project_dir).await?;
+    let mut paths = Vec::new();
+    match format {
+        "txt" => {
+            let p = export_project(&db, &storage, project.id, ExportFormat::Txt).await?;
+            paths.push(p.display().to_string());
+        }
+        "md" => {
+            let p = export_project(&db, &storage, project.id, ExportFormat::Markdown).await?;
+            paths.push(p.display().to_string());
+        }
+        _ => {
+            let p1 = export_project(&db, &storage, project.id, ExportFormat::Txt).await?;
+            let p2 = export_project(&db, &storage, project.id, ExportFormat::Markdown).await?;
+            paths.push(p1.display().to_string());
+            paths.push(p2.display().to_string());
+        }
+    }
+    Ok(paths)
+}
+
+async fn load_project_bundle(
+    project_dir: &Path,
+) -> anyhow::Result<(Database, ProjectStorage, Project, PromptEngine)> {
+    let storage = ProjectStorage::new(project_dir);
+    let config = storage.read_project_toml()?;
+    let db = Database::connect(&storage.db_path()).await?;
+    let project = db.get_project_by_slug(&config.slug).await?;
+    let prompts = PromptEngine::with_override_dir(project_dir.join("prompts"))?;
+    Ok((db, storage, project, prompts))
+}
+
+#[allow(dead_code)]
+fn _unused_bus_check(_bus: &EventBus) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use narratide_core::db::models::{ChapterStatus, NewChapter, NewRevisionPatch, PatchCategory};
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn desktop_backend_creates_lists_snapshots_and_overrides_patch() {
+        let ws = tempdir().unwrap();
+        let proj_dir_str = create_project_inner(CreateProjectInput {
+            workspace_dir: ws.path().display().to_string(),
+            slug: "desk-test".to_string(),
+            title: "데스크톱 테스트".to_string(),
+            topic_prompt: "주제 프롬프트".to_string(),
+            system_prompt: "시스템 프롬프트".to_string(),
+            target_chapters: 20,
+            chapter_min_chars: 2500,
+            chapter_max_chars: 5500,
+            profile: "medium".to_string(),
+            provider: LlmProviderKind::OpenAiCompat,
+            base_url: "http://127.0.0.1:1234/v1".to_string(),
+            model: "gemma-4-31b".to_string(),
+            context_limit: 24_576,
+        })
+        .await
+        .unwrap();
+
+        let listed = list_workspace_projects_inner(ws.path()).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].slug, "desk-test");
+
+        let proj_path = PathBuf::from(&proj_dir_str);
+        let (db, storage, project, _) = load_project_bundle(&proj_path).await.unwrap();
+        let ch = db
+            .upsert_chapter(&NewChapter {
+                project_id: project.id,
+                chapter_number: 1,
+                title: "1화".to_string(),
+                treatment_text: "트리트먼트".to_string(),
+                treatment_hash: "h".to_string(),
+                key_dialogues_json: "[]".to_string(),
+                target_chars: 2500,
+                status: ChapterStatus::Revised,
+            })
+            .await
+            .unwrap();
+        let draft = "첫째 문단입니다.\n\n둘째 문단의 어색한 표현입니다.";
+        db.save_chapter_draft(ch.id, draft, 27, "끝", ChapterStatus::Revised)
+            .await
+            .unwrap();
+        db.save_chapter_revised(ch.id, draft, 27, ChapterStatus::Revised)
+            .await
+            .unwrap();
+        storage.write_revised(1, draft).unwrap();
+
+        let patches = db
+            .insert_revision_patches(&[NewRevisionPatch {
+                chapter_id: ch.id,
+                paragraph_index: 2,
+                original_span: "어색한 표현입니다.".to_string(),
+                revised_span: "매끄러운 문장입니다.".to_string(),
+                category: PatchCategory::AwkwardStyle,
+                reason: "테스트".to_string(),
+                similarity_ratio: 0.65,
+                status: PatchStatus::RejectedGuardrail,
+            }])
+            .await
+            .unwrap();
+
+        let snap = get_project_snapshot_inner(&proj_path).await.unwrap();
+        assert_eq!(snap.chapters.len(), 1);
+
+        let updated_diff = override_revision_patch_inner(&proj_path, 1, patches[0].id, true)
+            .await
+            .unwrap();
+        assert!(updated_diff
+            .revised_content
+            .contains("매끄러운 문장입니다."));
+        assert_eq!(updated_diff.patches[0].status, PatchStatus::UserOverridden);
+
+        let exported = run_export_inner(&proj_path, "txt").await.unwrap();
+        assert_eq!(exported.len(), 1);
+        assert!(PathBuf::from(&exported[0]).is_file());
+    }
+}
