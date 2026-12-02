@@ -1,0 +1,872 @@
+//! OpenAI-compatible HTTP adapter targeting LM Studio (and compatible servers).
+
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::LlmProviderKind;
+use crate::error::{CoreError, CoreResult};
+use crate::llm::thinking::{detect_json_runaway, strip_thinking_blocks, ThinkingStreamSplitter};
+use crate::llm::{
+    ChatMessage, LlmProvider, LlmRequest, LlmResponseMeta, ModelInfo, ProviderHealth, StreamChunk,
+    TokenUsage,
+};
+
+/// LM Studio / OpenAI-compatible HTTP client.
+#[derive(Debug, Clone)]
+pub struct OpenAiCompatProvider {
+    client: reqwest::Client,
+    base_url: String,
+    api_key: Option<String>,
+}
+
+const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+
+impl OpenAiCompatProvider {
+    /// Creates a provider pointing at `base_url` (typically `http://127.0.0.1:1234/v1`).
+    pub fn new(base_url: impl Into<String>, api_key: Option<String>) -> CoreResult<Self> {
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        if base_url.is_empty() {
+            return Err(CoreError::Validation(
+                "OpenAiCompat base_url cannot be empty".to_string(),
+            ));
+        }
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()?;
+
+        Ok(Self {
+            client,
+            base_url,
+            api_key: api_key.filter(|k| !k.trim().is_empty()),
+        })
+    }
+
+    fn apply_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.api_key {
+            Some(key) => builder.header(AUTHORIZATION, format!("Bearer {key}")),
+            None => builder,
+        }
+    }
+
+    async fn consume_sse_response(
+        resp: reqwest::Response,
+        default_model: String,
+        started: Instant,
+        tx: Option<mpsc::Sender<StreamChunk>>,
+        cancel: CancellationToken,
+    ) -> CoreResult<(String, LlmResponseMeta)> {
+        let mut byte_stream = resp.bytes_stream();
+        let mut line_buf: Vec<u8> = Vec::new();
+        let mut splitter = ThinkingStreamSplitter::new();
+        let mut resolved_model = default_model;
+        let mut finish_reason = String::from("stop");
+        let mut usage: Option<TokenUsage> = None;
+        let mut reasoning_acc = String::new();
+        let mut prose_acc = String::new();
+        let mut cancelled = false;
+        let mut aborted_runaway = false;
+
+        'outer: loop {
+            let next_item = tokio::select! {
+                _ = cancel.cancelled() => {
+                    cancelled = true;
+                    break 'outer;
+                }
+                timed = tokio::time::timeout(STREAM_CHUNK_IDLE_TIMEOUT, byte_stream.next()) => {
+                    match timed {
+                        Ok(item) => item,
+                        Err(_) => {
+                            return Err(CoreError::LlmStream(format!(
+                                "OpenAI SSE stream idle for {}s without receiving a chunk",
+                                STREAM_CHUNK_IDLE_TIMEOUT.as_secs()
+                            )));
+                        }
+                    }
+                }
+            };
+
+            let Some(chunk_res) = next_item else {
+                break;
+            };
+            let bytes = chunk_res?;
+            line_buf.extend_from_slice(&bytes);
+
+            while let Some(newline_pos) = line_buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = line_buf.drain(..=newline_pos).collect();
+                let line = String::from_utf8_lossy(&raw_line);
+                let trimmed = line.trim_end_matches(['\r', '\n']).trim();
+                if trimmed.is_empty() || trimmed.starts_with(':') {
+                    continue;
+                }
+
+                let Some(data) = trimmed.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    break 'outer;
+                }
+
+                let parsed: SseChatChunk = serde_json::from_str(data).map_err(|e| {
+                    CoreError::LlmStream(format!("invalid OpenAI SSE JSON chunk: {e} ({data})"))
+                })?;
+
+                if let Some(m) = parsed.model {
+                    if !m.is_empty() {
+                        resolved_model = m;
+                    }
+                }
+                if let Some(u) = parsed.usage {
+                    usage = Some(u.into());
+                }
+
+                for choice in parsed.choices {
+                    if let Some(reason) = choice.finish_reason {
+                        if !reason.is_empty() {
+                            finish_reason = reason;
+                        }
+                    }
+                    if let Some(delta) = choice.delta {
+                        if let Some(r_delta) = delta.reasoning_content {
+                            if !r_delta.is_empty() {
+                                reasoning_acc.push_str(&r_delta);
+                                if let Some(sender) = &tx {
+                                    let _ = sender
+                                        .send(StreamChunk {
+                                            delta: r_delta,
+                                            is_reasoning: true,
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                        if let Some(c_delta) = delta.content {
+                            for sc in splitter.push(&c_delta) {
+                                if sc.is_reasoning {
+                                    reasoning_acc.push_str(&sc.delta);
+                                } else {
+                                    prose_acc.push_str(&sc.delta);
+                                }
+                                if let Some(sender) = &tx {
+                                    if sender.send(sc).await.is_err() {
+                                        cancelled = true;
+                                        break 'outer;
+                                    }
+                                } else if let Some(reason) = detect_json_runaway(&prose_acc) {
+                                    tracing::warn!(reason, "aborting runaway JSON SSE stream");
+                                    aborted_runaway = true;
+                                    break 'outer;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if cancelled {
+            finish_reason = "cancelled".to_string();
+        } else if aborted_runaway {
+            finish_reason = "repetition_aborted".to_string();
+        } else {
+            for sc in splitter.flush() {
+                if sc.is_reasoning {
+                    reasoning_acc.push_str(&sc.delta);
+                } else {
+                    prose_acc.push_str(&sc.delta);
+                }
+                if let Some(sender) = &tx {
+                    let _ = sender.send(sc).await;
+                }
+            }
+        }
+
+        Ok((
+            prose_acc,
+            LlmResponseMeta {
+                model: resolved_model,
+                finish_reason,
+                usage,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                reasoning_text: reasoning_acc,
+            },
+        ))
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct OpenAiChatRequest<'a> {
+    model: &'a str,
+    messages: &'a [ChatMessage],
+    stream: bool,
+    temperature: f32,
+    top_p: f32,
+    min_p: f32,
+    frequency_penalty: f32,
+    presence_penalty: f32,
+    repeat_penalty: f32,
+    max_tokens: u32,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    stop: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<ResponseFormat<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_template_kwargs: Option<ChatTemplateKwargs>,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatTemplateKwargs {
+    enable_thinking: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ResponseFormat<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    json_schema: JsonSchemaSpec<'a>,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonSchemaSpec<'a> {
+    name: &'a str,
+    strict: bool,
+    schema: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelsListResponse {
+    data: Vec<ModelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelEntry {
+    id: String,
+    owned_by: Option<String>,
+    context_length: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SseChatChunk {
+    model: Option<String>,
+    #[serde(default)]
+    choices: Vec<SseChoice>,
+    usage: Option<OpenAiUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SseChoice {
+    delta: Option<SseDelta>,
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SseDelta {
+    content: Option<String>,
+    reasoning_content: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NonStreamChatResponse {
+    model: Option<String>,
+    choices: Vec<NonStreamChoice>,
+    usage: Option<OpenAiUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NonStreamChoice {
+    message: NonStreamMessage,
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NonStreamMessage {
+    content: Option<String>,
+    reasoning_content: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiUsage {
+    prompt_tokens: Option<u32>,
+    completion_tokens: Option<u32>,
+    total_tokens: Option<u32>,
+}
+
+impl From<OpenAiUsage> for TokenUsage {
+    fn from(u: OpenAiUsage) -> Self {
+        let prompt_tokens = u.prompt_tokens.unwrap_or(0);
+        let completion_tokens = u.completion_tokens.unwrap_or(0);
+        let total_tokens = u.total_tokens.unwrap_or(prompt_tokens + completion_tokens);
+        Self {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for OpenAiCompatProvider {
+    async fn generate_stream(
+        &self,
+        req: LlmRequest,
+        tx: mpsc::Sender<StreamChunk>,
+        cancel: CancellationToken,
+    ) -> CoreResult<LlmResponseMeta> {
+        let started = Instant::now();
+        let url = format!("{}/chat/completions", self.base_url);
+
+        let (reasoning_effort, chat_template_kwargs) = if req.sampling.enable_thinking {
+            (None, None)
+        } else {
+            (
+                Some("none"),
+                Some(ChatTemplateKwargs {
+                    enable_thinking: false,
+                }),
+            )
+        };
+
+        let body = OpenAiChatRequest {
+            model: &req.model,
+            messages: &req.messages,
+            stream: true,
+            temperature: req.sampling.temperature,
+            top_p: req.sampling.top_p,
+            min_p: req.sampling.min_p,
+            frequency_penalty: req.sampling.frequency_penalty,
+            presence_penalty: req.sampling.presence_penalty,
+            repeat_penalty: req.sampling.repeat_penalty,
+            max_tokens: req.sampling.max_tokens,
+            stop: &req.stop,
+            stream_options: Some(StreamOptions {
+                include_usage: true,
+            }),
+            response_format: None,
+            reasoning_effort,
+            chat_template_kwargs,
+        };
+
+        let request_builder = self
+            .apply_auth(self.client.post(&url))
+            .header(CONTENT_TYPE, "application/json")
+            .json(&body);
+
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Ok(LlmResponseMeta {
+                    model: req.model,
+                    finish_reason: "cancelled".to_string(),
+                    usage: None,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    reasoning_text: String::new(),
+                });
+            }
+            res = request_builder.send() => res?,
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(CoreError::LlmApi {
+                status: status.as_u16(),
+                body: err_body,
+            });
+        }
+
+        let (_, meta) =
+            Self::consume_sse_response(resp, req.model, started, Some(tx), cancel).await?;
+        Ok(meta)
+    }
+
+    async fn generate_json_raw(
+        &self,
+        req: LlmRequest,
+        schema_name: &str,
+        json_schema: serde_json::Value,
+    ) -> CoreResult<(String, LlmResponseMeta)> {
+        let started = Instant::now();
+        let url = format!("{}/chat/completions", self.base_url);
+
+        let (reasoning_effort, chat_template_kwargs) = if req.sampling.enable_thinking {
+            (None, None)
+        } else {
+            (
+                Some("none"),
+                Some(ChatTemplateKwargs {
+                    enable_thinking: false,
+                }),
+            )
+        };
+
+        let body = OpenAiChatRequest {
+            model: &req.model,
+            messages: &req.messages,
+            stream: true,
+            temperature: req.sampling.temperature,
+            top_p: req.sampling.top_p,
+            min_p: req.sampling.min_p,
+            frequency_penalty: req.sampling.frequency_penalty,
+            presence_penalty: req.sampling.presence_penalty,
+            repeat_penalty: req.sampling.repeat_penalty,
+            max_tokens: req.sampling.max_tokens,
+            stop: &req.stop,
+            stream_options: Some(StreamOptions {
+                include_usage: true,
+            }),
+            response_format: req.sampling.strict_json_schema.then_some(ResponseFormat {
+                kind: "json_schema",
+                json_schema: JsonSchemaSpec {
+                    name: schema_name,
+                    strict: true,
+                    schema: json_schema,
+                },
+            }),
+            reasoning_effort,
+            chat_template_kwargs,
+        };
+
+        let resp = self
+            .apply_auth(self.client.post(&url))
+            .header(CONTENT_TYPE, "application/json")
+            .json(&body)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(CoreError::LlmApi {
+                status: status.as_u16(),
+                body: err_body,
+            });
+        }
+
+        let is_sse = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+        if is_sse {
+            return Self::consume_sse_response(
+                resp,
+                req.model,
+                started,
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+        }
+
+        let parsed: NonStreamChatResponse = resp.json().await?;
+        let choice =
+            parsed.choices.into_iter().next().ok_or_else(|| {
+                CoreError::LlmStream("empty choices in OpenAI response".to_string())
+            })?;
+
+        let raw_content = choice.message.content.unwrap_or_default();
+        let (prose, inline_reasoning) = strip_thinking_blocks(&raw_content);
+        let mut reasoning = choice.message.reasoning_content.unwrap_or_default();
+        if !inline_reasoning.is_empty() {
+            if !reasoning.is_empty() {
+                reasoning.push('\n');
+            }
+            reasoning.push_str(&inline_reasoning);
+        }
+
+        let meta = LlmResponseMeta {
+            model: parsed.model.unwrap_or(req.model),
+            finish_reason: choice.finish_reason.unwrap_or_else(|| "stop".to_string()),
+            usage: parsed.usage.map(Into::into),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            reasoning_text: reasoning,
+        };
+
+        Ok((prose, meta))
+    }
+
+    async fn health_check(&self) -> CoreResult<ProviderHealth> {
+        let models = self.list_models().await?;
+        let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+        Ok(ProviderHealth {
+            ok: true,
+            provider: LlmProviderKind::OpenAiCompat,
+            base_url: self.base_url.clone(),
+            detail: format!("connected ({} models)", ids.len()),
+            available_models: ids,
+        })
+    }
+
+    async fn list_models(&self) -> CoreResult<Vec<ModelInfo>> {
+        let url = format!("{}/models", self.base_url);
+        let resp = self.apply_auth(self.client.get(&url)).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(CoreError::LlmApi {
+                status: status.as_u16(),
+                body: err_body,
+            });
+        }
+
+        let parsed: ModelsListResponse = resp.json().await?;
+        Ok(parsed
+            .data
+            .into_iter()
+            .map(|m| ModelInfo {
+                id: m.id,
+                owned_by: m.owned_by,
+                context_length: m.context_length,
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use schemars::JsonSchema;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::config::SamplingPreset;
+    use crate::llm::watchdog::WatchdogConfig;
+    use crate::llm::{stream_with_watchdog, LlmProviderExt};
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, String) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end;
+        loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                header_end = buf.len();
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                let lower = line.to_ascii_lowercase();
+                lower
+                    .strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+
+        let first_line = headers.lines().next().unwrap_or("").to_string();
+        let body = String::from_utf8_lossy(&buf[header_end..]).to_string();
+        (first_line, body)
+    }
+
+    #[tokio::test]
+    async fn health_check_and_list_models() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (req_line, _) = read_http_request(&mut sock).await;
+            assert!(req_line.starts_with("GET /v1/models"));
+
+            let payload =
+                r#"{"data":[{"id":"gemma-4-31b","owned_by":"lmstudio","context_length":32768}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let provider = OpenAiCompatProvider::new(format!("http://{addr}/v1"), None).unwrap();
+        let health = provider.health_check().await.unwrap();
+        assert!(health.ok);
+        assert_eq!(health.available_models, vec!["gemma-4-31b"]);
+    }
+
+    #[tokio::test]
+    async fn sse_streaming_handles_utf8_boundaries_reasoning_and_length_reason() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (req_line, req_body) = read_http_request(&mut sock).await;
+            assert!(req_line.starts_with("POST /v1/chat/completions"));
+            let req_json: serde_json::Value = serde_json::from_str(&req_body).unwrap();
+            assert_eq!(req_json["reasoning_effort"], "none");
+            assert_eq!(req_json["chat_template_kwargs"]["enable_thinking"], false);
+
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+            // Mix reasoning_content, inline <think> tag, and split UTF-8 Korean line across TCP writes.
+            let sse_payload = concat!(
+                "data: {\"model\":\"gemma-4-31b\",\"choices\":[{\"delta\":{\"reasoning_content\":\"사고1\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<think>사고2</think>차가운 바람이 불었\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"다.\"},\"finish_reason\":\"length\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":45,\"total_tokens\":165}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let bytes = sse_payload.as_bytes();
+            let split_at = bytes.len() / 2;
+            sock.write_all(&bytes[..split_at]).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            sock.write_all(&bytes[split_at..]).await.unwrap();
+        });
+
+        let provider = OpenAiCompatProvider::new(format!("http://{addr}/v1"), None).unwrap();
+        let req = LlmRequest {
+            model: "gemma-4-31b".to_string(),
+            messages: vec![ChatMessage::user("집필 시작")],
+            sampling: SamplingPreset::prose(1024),
+            num_ctx: None,
+            stop: Vec::new(),
+        };
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let cancel = CancellationToken::new();
+        let meta = provider.generate_stream(req, tx, cancel).await.unwrap();
+
+        let mut prose = String::new();
+        let mut reasoning = String::new();
+        while let Some(c) = rx.recv().await {
+            if c.is_reasoning {
+                reasoning.push_str(&c.delta);
+            } else {
+                prose.push_str(&c.delta);
+            }
+        }
+
+        assert_eq!(prose, "차가운 바람이 불었다.");
+        assert_eq!(reasoning, "사고1사고2");
+        assert_eq!(meta.finish_reason, "length");
+        assert_eq!(meta.usage.unwrap().prompt_tokens, 120);
+    }
+
+    #[derive(Debug, Deserialize, JsonSchema, PartialEq)]
+    struct SampleExtract {
+        summary: String,
+        score: i32,
+    }
+
+    #[tokio::test]
+    async fn generate_structured_retries_with_feedback_and_fails_after_three_attempts() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let idx = calls_srv.fetch_add(1, Ordering::SeqCst);
+                let (_, req_body) = read_http_request(&mut sock).await;
+
+                let content = match idx {
+                    // Attempt 1: malformed JSON
+                    0 => r#"{"summary": "잘못된 JSON", "score": }"#.to_string(),
+                    // Attempt 2: verify feedback message arrived, return valid fenced JSON
+                    1 => {
+                        assert!(req_body.contains("JSON 스키마 파싱에 실패"));
+                        "```json\n{\"summary\":\"재시도 성공\",\"score\":95}\n```".to_string()
+                    }
+                    // Attempts 3..=5: always malformed for exhaustion test
+                    _ => "not json at all".to_string(),
+                };
+
+                let payload = serde_json::json!({
+                    "model": "gemma-4-31b",
+                    "choices": [{
+                        "message": { "content": content },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70 }
+                })
+                .to_string();
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let provider = OpenAiCompatProvider::new(format!("http://{addr}/v1"), None).unwrap();
+        let req = LlmRequest {
+            model: "gemma-4-31b".to_string(),
+            messages: vec![ChatMessage::user("추출 요청")],
+            sampling: SamplingPreset::extraction(512),
+            num_ctx: None,
+            stop: Vec::new(),
+        };
+
+        let (parsed, _) = provider
+            .generate_structured::<SampleExtract>(req.clone(), "SampleExtract")
+            .await
+            .expect("should recover on 2nd attempt");
+        assert_eq!(
+            parsed,
+            SampleExtract {
+                summary: "재시도 성공".to_string(),
+                score: 95
+            }
+        );
+
+        let err = provider
+            .generate_structured::<SampleExtract>(req, "SampleExtract")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CoreError::StructuredParseFailed { attempts: 3, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn omits_response_format_when_strict_json_schema_is_false() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (_, req_body) = read_http_request(&mut sock).await;
+            let req_json: serde_json::Value = serde_json::from_str(&req_body).unwrap();
+            assert!(req_json.get("response_format").is_none());
+
+            let payload = serde_json::json!({
+                "model": "gemma-4-31b",
+                "choices": [{
+                    "message": { "content": "{\"summary\":\"자유 JSON\",\"score\":88}" },
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let provider = OpenAiCompatProvider::new(format!("http://{addr}/v1"), None).unwrap();
+        let mut sampling = SamplingPreset::extraction(512);
+        sampling.strict_json_schema = false;
+        let req = LlmRequest {
+            model: "gemma-4-31b".to_string(),
+            messages: vec![ChatMessage::user("추출")],
+            sampling,
+            num_ctx: None,
+            stop: Vec::new(),
+        };
+
+        let (parsed, _) = provider
+            .generate_structured::<SampleExtract>(req, "SampleExtract")
+            .await
+            .unwrap();
+        assert_eq!(parsed.score, 88);
+    }
+
+    #[tokio::test]
+    async fn stream_with_watchdog_aborts_infinite_loop_and_rolls_back() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+            let intro = "data: {\"choices\":[{\"delta\":{\"content\":\"붉은 달빛이 낡은 성탑 위를 조용히 비추고 있었다. \"}}]}\n\n";
+            sock.write_all(intro.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+
+            let loop_line = "data: {\"choices\":[{\"delta\":{\"content\":\"그 순간 복도 저편에서 묵직한 발소리가 또다시 울려 퍼졌다. \"}}]}\n\n";
+            for _ in 0..20 {
+                if sock.write_all(loop_line.as_bytes()).await.is_err() {
+                    break;
+                }
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        let provider = OpenAiCompatProvider::new(format!("http://{addr}/v1"), None).unwrap();
+        let req = LlmRequest {
+            model: "gemma-4-31b".to_string(),
+            messages: vec![ChatMessage::user("계속")],
+            sampling: SamplingPreset::prose(1024),
+            num_ctx: None,
+            stop: Vec::new(),
+        };
+
+        let out = stream_with_watchdog(
+            &provider,
+            req,
+            WatchdogConfig::default(),
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert!(out.repetition_aborted);
+        assert_eq!(out.meta.finish_reason, "repetition_aborted");
+        assert!(out.prose.starts_with("붉은 달빛이 낡은 성탑 위를"));
+        // Verify consecutive duplicate did not remain in rolled-back prose.
+        assert_eq!(
+            out.prose
+                .matches("그 순간 복도 저편에서 묵직한 발소리가 또다시 울려 퍼졌다.")
+                .count(),
+            1
+        );
+    }
+}

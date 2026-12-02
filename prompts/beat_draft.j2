@@ -1,0 +1,76 @@
+[고정 작가 시스템 규칙]
+{{ system_prompt }}
+
+[한국어 장편 소설 집필 절대 원칙]
+1. 시점({{ pov }})을 단 한 문장도 벗어나지 마세요.
+2. 문체 가이드({{ style_guide }})를 따르고, 어색한 번역투("~에 의해", "그녀는 ~것을 깨달았다" 남발)를 피하세요.
+3. 설명하지 말고 장면과 행동, 감각으로 보여주세요(Show, Don't Tell).
+4. 장면 구분선(`---`, `***`), 메타 설명(`[장면 1]`, `계속...`, `제목:`), 요약 코멘트를 절대 출력하지 마세요. 오직 소설 본문만 쓰세요.
+5. 한자, 영어, 일본어 등 외국어를 섞지 말고 자연스러운 한글로만 서술하세요.
+
+[Tier 1: 세계관 및 현재 화 등장인물 상태]
+세계관: {{ worldbuilding }}
+{% if characters %}
+{% for c in characters %}
+- {{ c.name }} ({{ c.role }}): {{ c.static_profile }} / 현재 상태: {{ c.dynamic_state_json }}
+{% endfor %}
+{% endif %}
+
+{% if arc_summaries %}
+[Tier 2: 과거 아크 압축 기억]
+{% for arc in arc_summaries %}
+- [{{ arc.start_chapter }}~{{ arc.end_chapter }}편] {{ arc.summary_text }}
+{% endfor %}
+{% endif %}
+
+{% if recent_brief_summaries %}
+[Tier 2: 최근 회차 흐름]
+{% for r in recent_brief_summaries %}
+- {{ r.chapter_number }}편({{ r.title }}): {{ r.summary_brief }}
+{% endfor %}
+{% endif %}
+
+{% if prev_chapter_detailed %}
+[Tier 2: 직전 화 상세 요약]
+{{ prev_chapter_detailed }}
+{% endif %}
+
+{% if prev_chapter_ending_tail %}
+[직전 화 마지막 원문 연결부]
+{{ prev_chapter_ending_tail }}
+{% endif %}
+
+{% if active_plot_threads %}
+[Tier 3: 현재 살아있는 복선]
+{% for p in active_plot_threads %}
+- {{ p.title }} (도입 {{ p.introduced_chapter }}편): {{ p.description }}
+{% endfor %}
+{% endif %}
+
+[현재 집필 대상: {{ chapter_number }}편 "{{ chapter_title }}" — 시퀀스 {{ beat_order }}/{{ total_beats }}]
+전체 회차 트리트먼트:
+{{ current_treatment }}
+
+{% if key_dialogues %}
+회차 핵심 대사 참고:
+{% for d in key_dialogues %}
+- "{{ d }}"
+{% endfor %}
+{% endif %}
+
+{% if rolling_tail %}
+[이미 작성 완료된 직전 문맥 (절대 다시 쓰거나 요약하지 마세요)]
+{{ rolling_tail }}
+{% endif %}
+
+[이번 시퀀스({{ beat_order }}/{{ total_beats }}) 지시사항]
+- 목표 분량: 약 {{ beat_target_chars }}자 (한국어 공백 포함)
+- 지시 내용: {{ current_beat_instruction }}
+{% if next_beat_preview %}
+- [경계 엄수] 다음 시퀀스 예고("{{ next_beat_preview }}")의 사건은 절대 미리 쓰지 마세요. 이번 시퀀스의 사건과 감정선만 깊이 있게 묘사하고 멈추세요.
+{% endif %}
+{% if anti_repetition_hint %}
+- [반복 금지 경고] {{ anti_repetition_hint }}
+{% endif %}
+
+지금 바로 직전 문맥의 마지막 순간에 자연스럽게 이어지는 소설 본문을 작성하세요.

@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-release:
+    name: Build (${{ matrix.target_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target_name: windows-x86_64
+            cli_bin: narratide.exe
+            desktop_bin: narratide-desktop.exe
+            archive_ext: zip
+          - os: macos-latest
+            target_name: macos-universal
+            cli_bin: narratide
+            desktop_bin: narratide-desktop
+            archive_ext: tar.gz
+          - os: ubuntu-latest
+            target_name: linux-x86_64
+            cli_bin: narratide
+            desktop_bin: narratide-desktop
+            archive_ext: tar.gz
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Linux desktop dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release -p narratide-cli -p narratide-desktop
+
+      - name: Package Windows archive
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/release/${{ matrix.cli_bin }}" "dist/${{ matrix.cli_bin }}"
+          Copy-Item "target/release/${{ matrix.desktop_bin }}" "dist/${{ matrix.desktop_bin }}"
+          Compress-Archive -Path "dist/*" -DestinationPath "narratide-${{ github.ref_name }}-${{ matrix.target_name }}.zip"
+
+      - name: Package Unix archive
+        if: matrix.os != 'windows-latest'
+        run: |
+          mkdir -p dist
+          cp "target/release/${{ matrix.cli_bin }}" "dist/${{ matrix.cli_bin }}"
+          cp "target/release/${{ matrix.desktop_bin }}" "dist/${{ matrix.desktop_bin }}"
+          tar -czvf "narratide-${{ github.ref_name }}-${{ matrix.target_name }}.tar.gz" -C dist "${{ matrix.cli_bin }}" "${{ matrix.desktop_bin }}"
+
+      - name: Upload Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            narratide-${{ github.ref_name }}-${{ matrix.target_name }}.zip
+            narratide-${{ github.ref_name }}-${{ matrix.target_name }}.tar.gz

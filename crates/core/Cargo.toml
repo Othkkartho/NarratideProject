@@ -1,0 +1,27 @@
+[package]
+name = "narratide-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+tokio.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+reqwest.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true
+tokio-util.workspace = true
+schemars.workspace = true
+minijinja.workspace = true
+regex.workspace = true
+serde_yaml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
