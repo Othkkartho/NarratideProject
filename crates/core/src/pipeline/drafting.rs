@@ -1,0 +1,694 @@
+//! Stage 4: Beat-by-beat chapter drafting, truncation recovery, length guard,
+//! post-chapter extraction, and 5-chapter arc summaries.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{ModelProfile, SamplingPreset};
+use crate::db::models::{
+    BeatStatus, Chapter, ChapterStatus, DynamicCharacterState, NewArcSummary, NewGenerationRun,
+    NewPlotThread, PlotThreadStatus, ProjectStage,
+};
+use crate::error::{CoreError, CoreResult};
+use crate::events::PipelineEvent;
+use crate::llm::watchdog::WatchdogConfig;
+use crate::llm::{stream_with_watchdog, ChatMessage, LlmProviderExt, LlmRequest};
+use crate::memory::budget::TokenEstimator;
+use crate::memory::MemoryBuilder;
+use crate::pipeline::{
+    compute_ngram_jaccard, is_sentence_incomplete, strip_overlap_prefix, tail_chars,
+    PipelineContext,
+};
+
+const MAX_BEAT_ATTEMPTS: u32 = 3;
+const MAX_TRUNCATION_CONTINUATIONS: u32 = 2;
+const POST_BEAT_SIMILARITY_THRESHOLD: f64 = 0.25;
+
+/// Structured metadata extracted after completing a chapter (`post_extract.j2`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PostChapterExtraction {
+    pub summary_detailed: String,
+    pub summary_brief: String,
+    #[serde(default)]
+    pub character_updates: Vec<CharacterStateDelta>,
+    #[serde(default)]
+    pub new_plot_threads: Vec<NewPlotThreadSpec>,
+    #[serde(default)]
+    pub resolved_plot_threads: Vec<String>,
+}
+
+/// Dynamic state delta for an appearing character after a chapter finishes.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CharacterStateDelta {
+    pub name: String,
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default)]
+    pub condition: Option<String>,
+    #[serde(default)]
+    pub inventory_added: Vec<String>,
+    #[serde(default)]
+    pub inventory_removed: Vec<String>,
+    #[serde(default)]
+    pub current_goal: Option<String>,
+}
+
+/// Newly introduced plot thread extracted from a completed chapter.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NewPlotThreadSpec {
+    pub title: String,
+    pub description: String,
+}
+
+/// Structured 5-chapter arc compression output (`arc_summary.j2`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ArcSummaryOutput {
+    pub summary_text: String,
+}
+
+/// Stage 4: Drafts (or resumes) a single chapter beat-by-beat, writes `03_drafts/ep_NNN.txt`,
+/// and runs post-chapter extraction + 5-chapter arc summarization.
+pub async fn draft_chapter(
+    ctx: &PipelineContext<'_>,
+    project_id: i64,
+    chapter_number: i64,
+    cancel: CancellationToken,
+) -> CoreResult<Chapter> {
+    let _ = ctx.db.reset_stale_generating_beats(project_id).await?;
+    let mut project = ctx.db.get_project(project_id).await?;
+    let profile: ModelProfile = serde_json::from_str(&project.model_profile_json)?;
+    let chapter = ctx.db.get_chapter(project_id, chapter_number).await?;
+    let beats = ctx.db.list_chapter_beats(chapter.id).await?;
+    if beats.is_empty() {
+        return Err(CoreError::InvalidState(format!(
+            "chapter {chapter_number} has no beats; run Stage 3 treatment first"
+        )));
+    }
+
+    ctx.db
+        .update_project_stage(project.id, ProjectStage::Drafting)
+        .await?;
+    ctx.db
+        .update_chapter_status(chapter.id, ChapterStatus::Drafting)
+        .await?;
+    ctx.events.emit(PipelineEvent::StageStarted {
+        project_id: project.id,
+        stage: format!("draft_ep_{chapter_number}"),
+        message: format!("{}편 ({}) 집필 시작", chapter_number, chapter.title),
+    });
+
+    let total_beats = beats.len();
+    let mut completed_texts: Vec<String> = Vec::with_capacity(total_beats);
+
+    for (idx, beat) in beats.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled(format!(
+                "cancelled before chapter {chapter_number} beat {}",
+                beat.beat_order
+            )));
+        }
+
+        if beat.status == BeatStatus::Completed && !beat.generated_content.trim().is_empty() {
+            completed_texts.push(beat.generated_content.clone());
+            continue;
+        }
+
+        project = ctx.db.get_project(project_id).await?;
+        let prev_tail = completed_texts.last().map(String::as_str).unwrap_or("");
+        let next_preview = beats.get(idx + 1).map(|b| b.instruction.clone());
+
+        ctx.db.mark_beat_generating(beat.id).await?;
+        let assembled = MemoryBuilder::assemble_for_beat(
+            ctx.db,
+            &project,
+            &profile,
+            &chapter,
+            beat,
+            total_beats,
+            prev_tail,
+            next_preview.clone(),
+        )
+        .await?;
+
+        let mut anti_rep_hint: Option<String> = None;
+        let mut accepted_prose = String::new();
+        let mut accepted_finish_reason = String::from("stop");
+
+        for attempt in 1..=MAX_BEAT_ATTEMPTS {
+            let mut prompt_val = serde_json::to_value(&assembled)?;
+            if let Some(obj) = prompt_val.as_object_mut() {
+                obj.insert("anti_repetition_hint".to_string(), json!(anti_rep_hint));
+            }
+            let prompt = ctx.prompts.render("beat_draft.j2", prompt_val)?;
+            let prompt_chars = TokenEstimator::count_chars(&prompt);
+
+            let sampling = if attempt == 1 {
+                SamplingPreset::prose(profile.safe_output_tokens)
+            } else {
+                SamplingPreset::backoff(profile.safe_output_tokens)
+            };
+
+            let req = LlmRequest {
+                model: project.llm_model.clone(),
+                messages: vec![
+                    ChatMessage::system(project.system_prompt.clone()),
+                    ChatMessage::user(prompt),
+                ],
+                sampling,
+                num_ctx: Some(project.context_limit as u32),
+                stop: Vec::new(),
+            };
+
+            let events = ctx.events;
+            let ch_u32 = chapter_number as u32;
+            let beat_u32 = beat.beat_order as u32;
+            let out = match stream_with_watchdog(
+                ctx.provider,
+                req,
+                WatchdogConfig::default(),
+                cancel.clone(),
+                |chunk| {
+                    events.emit(PipelineEvent::StreamToken {
+                        chapter_number: Some(ch_u32),
+                        beat_order: Some(beat_u32),
+                        delta: chunk.delta.clone(),
+                        is_reasoning: chunk.is_reasoning,
+                    });
+                },
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ = ctx.db.fail_beat(beat.id, "error").await;
+                    return Err(err);
+                }
+            };
+
+            let _ = ctx
+                .db
+                .record_generation_run(&NewGenerationRun {
+                    project_id: project.id,
+                    chapter_id: Some(chapter.id),
+                    beat_id: Some(beat.id),
+                    stage: "beat_draft".to_string(),
+                    model_name: out.meta.model.clone(),
+                    prompt_tokens: out.meta.usage.map_or(0, |u| i64::from(u.prompt_tokens)),
+                    completion_tokens: out.meta.usage.map_or(0, |u| i64::from(u.completion_tokens)),
+                    elapsed_ms: out.meta.elapsed_ms as i64,
+                    finish_reason: out.meta.finish_reason.clone(),
+                    aborted_repetition: out.repetition_aborted,
+                    error_message: out.abort_reason.clone().unwrap_or_default(),
+                })
+                .await;
+
+            if let Some(usage) = out.meta.usage {
+                if usage.prompt_tokens > 0 {
+                    let calibrated = TokenEstimator::calibrate_ratio(
+                        project.ko_tokens_per_char,
+                        prompt_chars,
+                        usage.prompt_tokens,
+                    );
+                    let _ = ctx
+                        .db
+                        .update_project_ko_tokens_per_char(project.id, calibrated)
+                        .await;
+                }
+            }
+
+            if out.repetition_aborted {
+                let reason = out
+                    .abort_reason
+                    .clone()
+                    .unwrap_or_else(|| "streaming repetition watchdog triggered".to_string());
+                ctx.events.emit(PipelineEvent::RepetitionWarning {
+                    chapter_number: ch_u32,
+                    beat_order: beat_u32,
+                    reason: reason.clone(),
+                    retry_attempt: attempt,
+                });
+                if attempt < MAX_BEAT_ATTEMPTS {
+                    anti_rep_hint = Some(format!(
+                        "직전 생성에서 반복 루프({reason})가 감지되어 중단되었습니다. 같은 문장이나 구절을 되풀이하지 말고 새로운 사건 전개로 서술하세요."
+                    ));
+                    continue;
+                }
+            }
+
+            let mut prose = out.prose.trim().to_string();
+            let mut finish_reason = out.meta.finish_reason.clone();
+
+            // 1. Anti-truncation seamless continuation loop (up to 2 attempts).
+            let mut trunc_retries = 0_u32;
+            while !out.repetition_aborted
+                && trunc_retries < MAX_TRUNCATION_CONTINUATIONS
+                && (finish_reason == "length" || is_sentence_incomplete(&prose))
+            {
+                trunc_retries += 1;
+                ctx.events.emit(PipelineEvent::ContinuationTriggered {
+                    chapter_number: ch_u32,
+                    beat_order: beat_u32,
+                    reason: "finish_reason_length".to_string(),
+                });
+
+                let cont_prompt = ctx.prompts.render(
+                    "beat_continue.j2",
+                    json!({
+                        "system_prompt": project.system_prompt,
+                        "chapter_number": chapter_number,
+                        "beat_order": beat.beat_order,
+                        "current_beat_instruction": beat.instruction,
+                        "next_beat_preview": next_preview,
+                        "tail_excerpt": tail_chars(&prose, 550),
+                        "mode": "truncation",
+                        "current_chars": TokenEstimator::count_chars(&prose),
+                        "target_chars": beat.target_chars,
+                        "needed_chars": 250,
+                    }),
+                )?;
+
+                let cont_req = LlmRequest {
+                    model: project.llm_model.clone(),
+                    messages: vec![
+                        ChatMessage::system(project.system_prompt.clone()),
+                        ChatMessage::user(cont_prompt),
+                    ],
+                    sampling: SamplingPreset::prose(profile.safe_output_tokens),
+                    num_ctx: Some(project.context_limit as u32),
+                    stop: Vec::new(),
+                };
+
+                let cont = stream_with_watchdog(
+                    ctx.provider,
+                    cont_req,
+                    WatchdogConfig::default(),
+                    cancel.clone(),
+                    |chunk| {
+                        events.emit(PipelineEvent::StreamToken {
+                            chapter_number: Some(ch_u32),
+                            beat_order: Some(beat_u32),
+                            delta: chunk.delta.clone(),
+                            is_reasoning: chunk.is_reasoning,
+                        });
+                    },
+                )
+                .await?;
+
+                let stitched = strip_overlap_prefix(&prose, cont.prose.trim());
+                if stitched.trim().is_empty() {
+                    break;
+                }
+                append_clean_continuation(&mut prose, stitched);
+                finish_reason = cont.meta.finish_reason;
+                if cont.repetition_aborted {
+                    break;
+                }
+            }
+
+            // 2. Length Guard: if natural finish is < 70% of target_chars, run 1 expansion pass.
+            let current_chars = TokenEstimator::count_chars(&prose);
+            let min_threshold = (beat.target_chars.max(0) as usize * 70) / 100;
+            if !out.repetition_aborted && current_chars < min_threshold {
+                let needed = (beat.target_chars as usize).saturating_sub(current_chars);
+                ctx.events.emit(PipelineEvent::ContinuationTriggered {
+                    chapter_number: ch_u32,
+                    beat_order: beat_u32,
+                    reason: "length_guard_under_70pct".to_string(),
+                });
+
+                let exp_prompt = ctx.prompts.render(
+                    "beat_continue.j2",
+                    json!({
+                        "system_prompt": project.system_prompt,
+                        "chapter_number": chapter_number,
+                        "beat_order": beat.beat_order,
+                        "current_beat_instruction": beat.instruction,
+                        "next_beat_preview": next_preview,
+                        "tail_excerpt": tail_chars(&prose, 550),
+                        "mode": "expand",
+                        "current_chars": current_chars,
+                        "target_chars": beat.target_chars,
+                        "needed_chars": needed.max(200),
+                    }),
+                )?;
+
+                let exp_req = LlmRequest {
+                    model: project.llm_model.clone(),
+                    messages: vec![
+                        ChatMessage::system(project.system_prompt.clone()),
+                        ChatMessage::user(exp_prompt),
+                    ],
+                    sampling: SamplingPreset::prose(profile.safe_output_tokens),
+                    num_ctx: Some(project.context_limit as u32),
+                    stop: Vec::new(),
+                };
+
+                let exp = stream_with_watchdog(
+                    ctx.provider,
+                    exp_req,
+                    WatchdogConfig::default(),
+                    cancel.clone(),
+                    |chunk| {
+                        events.emit(PipelineEvent::StreamToken {
+                            chapter_number: Some(ch_u32),
+                            beat_order: Some(beat_u32),
+                            delta: chunk.delta.clone(),
+                            is_reasoning: chunk.is_reasoning,
+                        });
+                    },
+                )
+                .await?;
+
+                if !exp.repetition_aborted {
+                    let stitched = strip_overlap_prefix(&prose, exp.prose.trim());
+                    if TokenEstimator::count_chars(stitched) >= 80
+                        && compute_ngram_jaccard(&prose, stitched, 5)
+                            < POST_BEAT_SIMILARITY_THRESHOLD
+                    {
+                        append_clean_continuation(&mut prose, stitched);
+                    }
+                }
+            }
+
+            // 3. Post-beat deterministic similarity gate against prior beats in the same chapter.
+            let max_sim = completed_texts
+                .iter()
+                .map(|prev| compute_ngram_jaccard(prev, &prose, 5))
+                .fold(0.0_f64, f64::max);
+
+            if max_sim >= POST_BEAT_SIMILARITY_THRESHOLD && attempt < MAX_BEAT_ATTEMPTS {
+                let reason = format!(
+                    "5-gram Jaccard similarity {max_sim:.2} exceeded {POST_BEAT_SIMILARITY_THRESHOLD:.2}"
+                );
+                ctx.events.emit(PipelineEvent::RepetitionWarning {
+                    chapter_number: ch_u32,
+                    beat_order: beat_u32,
+                    reason: reason.clone(),
+                    retry_attempt: attempt,
+                });
+                anti_rep_hint = Some(format!(
+                    "이전 시퀀스 본문과 문장 유사도가 너무 높습니다({reason}). 앞선 시퀀스에서 이미 쓴 묘사를 반복하지 말고 다음 순간부터 진행하세요."
+                ));
+                continue;
+            }
+
+            accepted_prose = prose;
+            accepted_finish_reason = finish_reason;
+            break;
+        }
+
+        if accepted_prose.trim().is_empty() {
+            ctx.db.fail_beat(beat.id, &accepted_finish_reason).await?;
+            return Err(CoreError::LlmStream(format!(
+                "beat {} of chapter {} produced empty prose after {MAX_BEAT_ATTEMPTS} attempts",
+                beat.beat_order, chapter_number
+            )));
+        }
+
+        let char_count = TokenEstimator::count_chars(&accepted_prose) as i64;
+        ctx.db
+            .complete_beat(
+                beat.id,
+                &accepted_prose,
+                char_count,
+                &accepted_finish_reason,
+            )
+            .await?;
+
+        ctx.events.emit(PipelineEvent::BeatCompleted {
+            chapter_number: chapter_number as u32,
+            beat_order: beat.beat_order as u32,
+            char_count: char_count as usize,
+            target_chars: beat.target_chars as usize,
+        });
+
+        completed_texts.push(accepted_prose);
+    }
+
+    let draft_content = completed_texts.join("\n\n");
+    let draft_chars = TokenEstimator::count_chars(&draft_content) as i64;
+    let ending_tail = tail_chars(&draft_content, 700);
+
+    let draft_path = ctx
+        .storage
+        .write_draft(chapter_number as u32, &draft_content)?;
+    ctx.db
+        .save_chapter_draft(
+            chapter.id,
+            &draft_content,
+            draft_chars,
+            &ending_tail,
+            ChapterStatus::DraftReview,
+        )
+        .await?;
+
+    ctx.events.emit(PipelineEvent::ChapterMerged {
+        chapter_number: chapter_number as u32,
+        total_chars: draft_chars as usize,
+        file_path: draft_path.display().to_string(),
+    });
+
+    extract_post_chapter(ctx, project_id, chapter_number).await?;
+
+    if chapter_number % 5 == 0 {
+        generate_arc_summary(ctx, project_id, chapter_number).await?;
+    }
+
+    ctx.events.emit(PipelineEvent::StageCompleted {
+        project_id,
+        stage: format!("draft_ep_{chapter_number}"),
+    });
+
+    ctx.db.get_chapter(project_id, chapter_number).await
+}
+
+/// Sequentially drafts all chapters whose status has not yet reached `DraftReview` or beyond.
+pub async fn draft_all_remaining(
+    ctx: &PipelineContext<'_>,
+    project_id: i64,
+    cancel: CancellationToken,
+) -> CoreResult<Vec<Chapter>> {
+    let chapters = ctx.db.list_chapters(project_id).await?;
+    if chapters.is_empty() {
+        return Err(CoreError::InvalidState(
+            "no chapters found; run Stage 3 treatment first".to_string(),
+        ));
+    }
+
+    let mut drafted = Vec::new();
+    for ch in chapters {
+        if matches!(
+            ch.status,
+            ChapterStatus::Pending | ChapterStatus::TreatmentReady | ChapterStatus::Drafting
+        ) {
+            let done = draft_chapter(ctx, project_id, ch.chapter_number, cancel.clone()).await?;
+            drafted.push(done);
+        }
+    }
+    Ok(drafted)
+}
+
+/// Extracts summaries, dynamic character updates, and plot thread updates after a chapter is drafted.
+pub async fn extract_post_chapter(
+    ctx: &PipelineContext<'_>,
+    project_id: i64,
+    chapter_number: i64,
+) -> CoreResult<()> {
+    let project = ctx.db.get_project(project_id).await?;
+    let profile: ModelProfile = serde_json::from_str(&project.model_profile_json)?;
+    let chapter = ctx.db.get_chapter(project_id, chapter_number).await?;
+    let characters = ctx.db.list_characters(project_id).await?;
+    let active_threads = ctx.db.list_active_plot_threads(project_id).await?;
+
+    let prompt = ctx.prompts.render(
+        "post_extract.j2",
+        json!({
+            "chapter_number": chapter.chapter_number,
+            "chapter_title": chapter.title,
+            "chapter_text": chapter.draft_content,
+            "existing_characters": characters.iter().map(|c| json!({
+                "name": c.name,
+                "role": c.role,
+                "dynamic_state_json": c.dynamic_state_json,
+            })).collect::<Vec<_>>(),
+            "active_plot_threads": active_threads.iter().map(|p| json!({
+                "title": p.title,
+                "description": p.description,
+            })).collect::<Vec<_>>(),
+        }),
+    )?;
+
+    let req = LlmRequest {
+        model: project.llm_model.clone(),
+        messages: vec![
+            ChatMessage::system(
+                "당신은 한국어 소설 회차 원고에서 요약, 인물 상태, 복선 변동을 JSON으로 추출하는 분석기입니다.",
+            ),
+            ChatMessage::user(prompt),
+        ],
+        sampling: SamplingPreset::extraction(profile.safe_output_tokens.min(2048)),
+        num_ctx: Some(project.context_limit as u32),
+        stop: Vec::new(),
+    };
+
+    let (extracted, _) = ctx
+        .provider
+        .generate_structured::<PostChapterExtraction>(req, "PostChapterExtraction")
+        .await?;
+
+    ctx.db
+        .save_chapter_summaries(
+            chapter.id,
+            &extracted.summary_detailed,
+            &extracted.summary_brief,
+        )
+        .await?;
+
+    for delta in extracted.character_updates {
+        if let Some(ch_row) = characters.iter().find(|c| c.name == delta.name) {
+            let mut state: DynamicCharacterState =
+                serde_json::from_str(&ch_row.dynamic_state_json).unwrap_or_default();
+            if let Some(loc) = delta.location {
+                if !loc.trim().is_empty() {
+                    state.location = loc;
+                }
+            }
+            if let Some(cond) = delta.condition {
+                if !cond.trim().is_empty() {
+                    state.condition = cond;
+                }
+            }
+            for item in delta.inventory_added {
+                if !item.trim().is_empty() && !state.inventory.contains(&item) {
+                    state.inventory.push(item);
+                }
+            }
+            if !delta.inventory_removed.is_empty() {
+                state
+                    .inventory
+                    .retain(|item| !delta.inventory_removed.contains(item));
+            }
+            if let Some(goal) = delta.current_goal {
+                if !goal.trim().is_empty() {
+                    state.current_goal = goal;
+                }
+            }
+            let updated_json = serde_json::to_string(&state)?;
+            ctx.db
+                .update_character_dynamic_state(ch_row.id, &updated_json, chapter_number)
+                .await?;
+        }
+    }
+
+    let all_threads = ctx.db.list_all_plot_threads(project_id).await?;
+    for new_t in extracted.new_plot_threads {
+        if !new_t.title.trim().is_empty() && !all_threads.iter().any(|t| t.title == new_t.title) {
+            ctx.db
+                .create_plot_thread(&NewPlotThread {
+                    project_id,
+                    title: new_t.title,
+                    description: new_t.description,
+                    introduced_chapter: chapter_number,
+                    status: PlotThreadStatus::Open,
+                })
+                .await?;
+        }
+    }
+
+    for resolved_title in extracted.resolved_plot_threads {
+        if let Some(found) = all_threads.iter().find(|t| t.title == resolved_title) {
+            ctx.db
+                .update_plot_thread_status(
+                    found.id,
+                    PlotThreadStatus::Resolved,
+                    Some(chapter_number),
+                )
+                .await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Compresses chapters `end_chapter - 4 ..= end_chapter` into a single `arc_summaries` entry.
+pub async fn generate_arc_summary(
+    ctx: &PipelineContext<'_>,
+    project_id: i64,
+    end_chapter: i64,
+) -> CoreResult<()> {
+    let start_chapter = (end_chapter - 4).max(1);
+    let arc_index = ((end_chapter - 1) / 5) + 1;
+    let project = ctx.db.get_project(project_id).await?;
+    let profile: ModelProfile = serde_json::from_str(&project.model_profile_json)?;
+
+    let chapters: Vec<_> = ctx
+        .db
+        .list_chapters(project_id)
+        .await?
+        .into_iter()
+        .filter(|c| c.chapter_number >= start_chapter && c.chapter_number <= end_chapter)
+        .collect();
+
+    if chapters.is_empty() {
+        return Ok(());
+    }
+
+    let prompt = ctx.prompts.render(
+        "arc_summary.j2",
+        json!({
+            "start_chapter": start_chapter,
+            "end_chapter": end_chapter,
+            "arc_index": arc_index,
+            "chapters": chapters.iter().map(|c| json!({
+                "chapter_number": c.chapter_number,
+                "title": c.title,
+                "summary_detailed": if c.summary_detailed.is_empty() { &c.summary_brief } else { &c.summary_detailed },
+            })).collect::<Vec<_>>(),
+        }),
+    )?;
+
+    let req = LlmRequest {
+        model: project.llm_model.clone(),
+        messages: vec![
+            ChatMessage::system(
+                "당신은 한국어 장편 소설의 5화 단위 서사를 압축 요약하는 편집자입니다.",
+            ),
+            ChatMessage::user(prompt),
+        ],
+        sampling: SamplingPreset::extraction(profile.safe_output_tokens.min(1536)),
+        num_ctx: Some(project.context_limit as u32),
+        stop: Vec::new(),
+    };
+
+    let (arc_out, _) = ctx
+        .provider
+        .generate_structured::<ArcSummaryOutput>(req, "ArcSummaryOutput")
+        .await?;
+
+    ctx.db
+        .upsert_arc_summary(&NewArcSummary {
+            project_id,
+            arc_index,
+            start_chapter,
+            end_chapter,
+            summary_text: arc_out.summary_text,
+        })
+        .await?;
+
+    Ok(())
+}
+
+fn append_clean_continuation(prose: &mut String, stitched: &str) {
+    let needs_space = prose
+        .chars()
+        .next_back()
+        .is_some_and(|c| matches!(c, '.' | '!' | '?' | '…' | '"' | '”' | '’'))
+        && stitched.chars().next().is_some_and(|c| !c.is_whitespace());
+
+    if needs_space {
+        prose.push(' ');
+    }
+    prose.push_str(stitched);
+}

@@ -1,0 +1,26 @@
+다음은 {{ chapter_number }}편 "{{ chapter_title }}"의 완성된 원고입니다.
+다음 화 집필을 위해 요약, 등장인물 상태 변화, 복선 변동을 JSON으로 추출하세요.
+
+[원고 본문]
+{{ chapter_text }}
+
+{% if existing_characters %}
+[기존 등장인물 목록]
+{% for c in existing_characters %}
+- {{ c.name }} ({{ c.role }}): {{ c.dynamic_state_json }}
+{% endfor %}
+{% endif %}
+
+{% if active_plot_threads %}
+[현재 미회수 복선 목록]
+{% for p in active_plot_threads %}
+- {{ p.title }}: {{ p.description }}
+{% endfor %}
+{% endif %}
+
+[추출 지시]
+- summary_detailed: 400~600자 분량의 상세 사건·감정·단서 요약
+- summary_brief: 120~200자 분량의 핵심 사건 압축 요약
+- character_updates: 이번 화에서 위치, 부상/컨디션, 소지품, 관계, 목표가 변한 인물의 최신 상태
+- new_plot_threads: 이번 화에서 새로 던져진 복선 목록
+- resolved_plot_threads: 이번 화에서 명확히 회수/해결된 기존 복선의 정확한 title 목록

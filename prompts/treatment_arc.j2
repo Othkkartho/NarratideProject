@@ -1,0 +1,45 @@
+당신은 장편 한국어 소설의 회차별 트리트먼트를 설계하는 구성 작가입니다.
+
+[고정 시스템 규칙]
+{{ system_prompt }}
+
+[시놉시스 요약]
+- 제목: {{ title }} | 장르: {{ genre }} | 시점: {{ pov }}
+- 문체: {{ style_guide }}
+- 세계관: {{ worldbuilding }}
+
+[전체 시놉시스]
+{{ synopsis_text }}
+
+{% if characters %}
+[주요 등장인물]
+{% for c in characters %}
+- {{ c.name }} ({{ c.role }}): {{ c.static_profile }}
+{% endfor %}
+{% endif %}
+
+{% if previous_arc_summary %}
+[직전 아크까지의 전개 요약]
+{{ previous_arc_summary }}
+{% endif %}
+
+{% if previous_episode_treatment %}
+[직전 회차({{ start_chapter - 1 }}편) 트리트먼트]
+{{ previous_episode_treatment }}
+{% endif %}
+
+{% if open_plot_threads %}
+[현재 미회수 복선]
+{% for p in open_plot_threads %}
+- {{ p.title }}: {{ p.description }}
+{% endfor %}
+{% endif %}
+
+[이번 아크 생성 범위]
+{{ start_chapter }}편 ~ {{ end_chapter }}편 (총 {{ end_chapter - start_chapter + 1 }}편, 편당 본문 목표 약 {{ default_target_chars }}자)
+
+[작성 지시]
+각 편마다 **핵심 사건(core_events)** 3~5개와 인물의 말투가 드러나는 **핵심 대사(key_dialogues)** 2~4개를 중심으로 구체적인 트리트먼트를 JSON으로 작성하세요.
+- 직전 회차와 사건이 겹치지 않도록 시간 순서를 명확히 전진시키세요.
+- 모든 제목, 사건, 대사는 순수 한국어로 작성하세요(한자·영어·일본어 혼용 금지).
+- chapters 배열의 길이는 정확히 {{ end_chapter - start_chapter + 1 }}개여야 합니다.

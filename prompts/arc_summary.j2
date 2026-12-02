@@ -1,0 +1,10 @@
+다음은 장편 소설의 {{ start_chapter }}편 ~ {{ end_chapter }}편(아크 {{ arc_index }}) 상세 요약들입니다.
+장기 기억(Tier 2)에 보관할 수 있도록 5편의 핵심 사건, 인물 변화, 세계관/복선 진전을 500~700자 내외의 단일 아크 요약으로 압축하세요.
+
+{% for ch in chapters %}
+[{{ ch.chapter_number }}편: {{ ch.title }}]
+{{ ch.summary_detailed }}
+
+{% endfor %}
+
+반드시 JSON 객체({ "summary_text": "..." })로 출력하세요.

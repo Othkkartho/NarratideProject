@@ -1,0 +1,617 @@
+//! Ollama native `/api/chat` HTTP adapter supporting `options.num_ctx` and NDJSON streaming.
+
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use reqwest::header::CONTENT_TYPE;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::LlmProviderKind;
+use crate::error::{CoreError, CoreResult};
+use crate::llm::thinking::{detect_json_runaway, strip_thinking_blocks, ThinkingStreamSplitter};
+use crate::llm::{
+    ChatMessage, LlmProvider, LlmRequest, LlmResponseMeta, ModelInfo, ProviderHealth, StreamChunk,
+    TokenUsage,
+};
+
+/// Ollama native HTTP API client.
+#[derive(Debug, Clone)]
+pub struct OllamaProvider {
+    client: reqwest::Client,
+    base_url: String,
+}
+
+const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+
+impl OllamaProvider {
+    /// Creates an Ollama provider pointing at `base_url` (typically `http://127.0.0.1:11434`).
+    pub fn new(base_url: impl Into<String>) -> CoreResult<Self> {
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        if base_url.is_empty() {
+            return Err(CoreError::Validation(
+                "Ollama base_url cannot be empty".to_string(),
+            ));
+        }
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()?;
+
+        Ok(Self { client, base_url })
+    }
+
+    async fn consume_ndjson_response(
+        resp: reqwest::Response,
+        default_model: String,
+        started: Instant,
+        tx: Option<mpsc::Sender<StreamChunk>>,
+        cancel: CancellationToken,
+    ) -> CoreResult<(String, LlmResponseMeta)> {
+        let mut byte_stream = resp.bytes_stream();
+        let mut line_buf: Vec<u8> = Vec::new();
+        let mut splitter = ThinkingStreamSplitter::new();
+        let mut resolved_model = default_model;
+        let mut finish_reason = String::from("stop");
+        let mut usage: Option<TokenUsage> = None;
+        let mut reasoning_acc = String::new();
+        let mut prose_acc = String::new();
+        let mut cancelled = false;
+        let mut aborted_runaway = false;
+
+        'outer: loop {
+            let next_item = tokio::select! {
+                _ = cancel.cancelled() => {
+                    cancelled = true;
+                    break 'outer;
+                }
+                timed = tokio::time::timeout(STREAM_CHUNK_IDLE_TIMEOUT, byte_stream.next()) => {
+                    match timed {
+                        Ok(item) => item,
+                        Err(_) => {
+                            return Err(CoreError::LlmStream(format!(
+                                "Ollama NDJSON stream idle for {}s without receiving a chunk",
+                                STREAM_CHUNK_IDLE_TIMEOUT.as_secs()
+                            )));
+                        }
+                    }
+                }
+            };
+
+            let Some(chunk_res) = next_item else {
+                break;
+            };
+            let bytes = chunk_res?;
+            line_buf.extend_from_slice(&bytes);
+
+            while let Some(newline_pos) = line_buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = line_buf.drain(..=newline_pos).collect();
+                let line = String::from_utf8_lossy(&raw_line);
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+
+                let frame: OllamaChatFrame = serde_json::from_str(trimmed).map_err(|e| {
+                    CoreError::LlmStream(format!("invalid Ollama NDJSON frame: {e} ({trimmed})"))
+                })?;
+
+                if let Some(m) = frame.model {
+                    if !m.is_empty() {
+                        resolved_model = m;
+                    }
+                }
+
+                if let Some(msg) = frame.message {
+                    if let Some(t_delta) = msg.thinking {
+                        if !t_delta.is_empty() {
+                            reasoning_acc.push_str(&t_delta);
+                            if let Some(sender) = &tx {
+                                let _ = sender
+                                    .send(StreamChunk {
+                                        delta: t_delta,
+                                        is_reasoning: true,
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                    if let Some(c_delta) = msg.content {
+                        for sc in splitter.push(&c_delta) {
+                            if sc.is_reasoning {
+                                reasoning_acc.push_str(&sc.delta);
+                            } else {
+                                prose_acc.push_str(&sc.delta);
+                            }
+                            if let Some(sender) = &tx {
+                                if sender.send(sc).await.is_err() {
+                                    cancelled = true;
+                                    break 'outer;
+                                }
+                            } else if let Some(reason) = detect_json_runaway(&prose_acc) {
+                                tracing::warn!(reason, "aborting runaway JSON NDJSON stream");
+                                aborted_runaway = true;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+
+                if frame.done {
+                    if let Some(reason) = frame.done_reason {
+                        if !reason.is_empty() {
+                            finish_reason = reason;
+                        }
+                    }
+                    let prompt_tokens = frame.prompt_eval_count.unwrap_or(0);
+                    let completion_tokens = frame.eval_count.unwrap_or(0);
+                    if prompt_tokens > 0 || completion_tokens > 0 {
+                        usage = Some(TokenUsage {
+                            prompt_tokens,
+                            completion_tokens,
+                            total_tokens: prompt_tokens + completion_tokens,
+                        });
+                    }
+                    break 'outer;
+                }
+            }
+        }
+
+        if cancelled {
+            finish_reason = "cancelled".to_string();
+        } else if aborted_runaway {
+            finish_reason = "repetition_aborted".to_string();
+        } else {
+            for sc in splitter.flush() {
+                if sc.is_reasoning {
+                    reasoning_acc.push_str(&sc.delta);
+                } else {
+                    prose_acc.push_str(&sc.delta);
+                }
+                if let Some(sender) = &tx {
+                    let _ = sender.send(sc).await;
+                }
+            }
+        }
+
+        Ok((
+            prose_acc,
+            LlmResponseMeta {
+                model: resolved_model,
+                finish_reason,
+                usage,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                reasoning_text: reasoning_acc,
+            },
+        ))
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct OllamaChatRequest<'a> {
+    model: &'a str,
+    messages: &'a [ChatMessage],
+    stream: bool,
+    options: OllamaOptions<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    think: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+struct OllamaOptions<'a> {
+    temperature: f32,
+    top_p: f32,
+    min_p: f32,
+    repeat_penalty: f32,
+    num_predict: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    num_ctx: Option<u32>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    stop: &'a [String],
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaTagsResponse {
+    #[serde(default)]
+    models: Vec<OllamaTagModel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaTagModel {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaChatFrame {
+    model: Option<String>,
+    message: Option<OllamaChatMessage>,
+    #[serde(default)]
+    done: bool,
+    done_reason: Option<String>,
+    prompt_eval_count: Option<u32>,
+    eval_count: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaChatMessage {
+    content: Option<String>,
+    thinking: Option<String>,
+}
+
+#[async_trait]
+impl LlmProvider for OllamaProvider {
+    async fn generate_stream(
+        &self,
+        req: LlmRequest,
+        tx: mpsc::Sender<StreamChunk>,
+        cancel: CancellationToken,
+    ) -> CoreResult<LlmResponseMeta> {
+        let started = Instant::now();
+        let url = format!("{}/api/chat", self.base_url);
+
+        let body = OllamaChatRequest {
+            model: &req.model,
+            messages: &req.messages,
+            stream: true,
+            options: OllamaOptions {
+                temperature: req.sampling.temperature,
+                top_p: req.sampling.top_p,
+                min_p: req.sampling.min_p,
+                repeat_penalty: req.sampling.repeat_penalty,
+                num_predict: req.sampling.max_tokens,
+                num_ctx: req.num_ctx,
+                stop: &req.stop,
+            },
+            format: None,
+            think: (!req.sampling.enable_thinking).then_some(false),
+        };
+
+        let request_builder = self
+            .client
+            .post(&url)
+            .header(CONTENT_TYPE, "application/json")
+            .json(&body);
+
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Ok(LlmResponseMeta {
+                    model: req.model,
+                    finish_reason: "cancelled".to_string(),
+                    usage: None,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    reasoning_text: String::new(),
+                });
+            }
+            res = request_builder.send() => res?,
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(CoreError::LlmApi {
+                status: status.as_u16(),
+                body: err_body,
+            });
+        }
+
+        let (_, meta) =
+            Self::consume_ndjson_response(resp, req.model, started, Some(tx), cancel).await?;
+        Ok(meta)
+    }
+
+    async fn generate_json_raw(
+        &self,
+        req: LlmRequest,
+        _schema_name: &str,
+        json_schema: serde_json::Value,
+    ) -> CoreResult<(String, LlmResponseMeta)> {
+        let started = Instant::now();
+        let url = format!("{}/api/chat", self.base_url);
+
+        let body = OllamaChatRequest {
+            model: &req.model,
+            messages: &req.messages,
+            stream: true,
+            options: OllamaOptions {
+                temperature: req.sampling.temperature,
+                top_p: req.sampling.top_p,
+                min_p: req.sampling.min_p,
+                repeat_penalty: req.sampling.repeat_penalty,
+                num_predict: req.sampling.max_tokens,
+                num_ctx: req.num_ctx,
+                stop: &req.stop,
+            },
+            format: req.sampling.strict_json_schema.then_some(json_schema),
+            think: (!req.sampling.enable_thinking).then_some(false),
+        };
+
+        let resp = self
+            .client
+            .post(&url)
+            .header(CONTENT_TYPE, "application/json")
+            .json(&body)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(CoreError::LlmApi {
+                status: status.as_u16(),
+                body: err_body,
+            });
+        }
+
+        let is_ndjson = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| {
+                let lower = ct.to_ascii_lowercase();
+                lower.contains("ndjson") || lower.contains("text/event-stream")
+            });
+
+        if is_ndjson {
+            return Self::consume_ndjson_response(
+                resp,
+                req.model,
+                started,
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+        }
+
+        let frame: OllamaChatFrame = resp.json().await?;
+        let msg = frame.message.ok_or_else(|| {
+            CoreError::LlmStream("missing message in Ollama response".to_string())
+        })?;
+
+        let raw_content = msg.content.unwrap_or_default();
+        let (prose, inline_reasoning) = strip_thinking_blocks(&raw_content);
+        let mut reasoning = msg.thinking.unwrap_or_default();
+        if !inline_reasoning.is_empty() {
+            if !reasoning.is_empty() {
+                reasoning.push('\n');
+            }
+            reasoning.push_str(&inline_reasoning);
+        }
+
+        let prompt_tokens = frame.prompt_eval_count.unwrap_or(0);
+        let completion_tokens = frame.eval_count.unwrap_or(0);
+        let usage = (prompt_tokens > 0 || completion_tokens > 0).then_some(TokenUsage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+        });
+
+        let meta = LlmResponseMeta {
+            model: frame.model.unwrap_or(req.model),
+            finish_reason: frame.done_reason.unwrap_or_else(|| "stop".to_string()),
+            usage,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            reasoning_text: reasoning,
+        };
+
+        Ok((prose, meta))
+    }
+
+    async fn health_check(&self) -> CoreResult<ProviderHealth> {
+        let models = self.list_models().await?;
+        let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+        Ok(ProviderHealth {
+            ok: true,
+            provider: LlmProviderKind::Ollama,
+            base_url: self.base_url.clone(),
+            detail: format!("connected ({} models)", ids.len()),
+            available_models: ids,
+        })
+    }
+
+    async fn list_models(&self) -> CoreResult<Vec<ModelInfo>> {
+        let url = format!("{}/api/tags", self.base_url);
+        let resp = self.client.get(&url).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(CoreError::LlmApi {
+                status: status.as_u16(),
+                body: err_body,
+            });
+        }
+
+        let parsed: OllamaTagsResponse = resp.json().await?;
+        Ok(parsed
+            .models
+            .into_iter()
+            .map(|m| ModelInfo {
+                id: m.name,
+                owned_by: Some("ollama".to_string()),
+                context_length: None,
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use schemars::JsonSchema;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::config::SamplingPreset;
+    use crate::llm::LlmProviderExt;
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, String) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end;
+        loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                header_end = buf.len();
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                let lower = line.to_ascii_lowercase();
+                lower
+                    .strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+
+        let first_line = headers.lines().next().unwrap_or("").to_string();
+        let body = String::from_utf8_lossy(&buf[header_end..]).to_string();
+        (first_line, body)
+    }
+
+    #[tokio::test]
+    async fn ollama_tags_and_ndjson_stream_with_num_ctx() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            // 1. /api/tags
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (req_line, _) = read_http_request(&mut sock).await;
+            assert!(req_line.starts_with("GET /api/tags"));
+            let tags = r#"{"models":[{"name":"gemma4:31b"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                tags.len(),
+                tags
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            drop(sock);
+
+            // 2. /api/chat stream
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (req_line, body) = read_http_request(&mut sock).await;
+            assert!(req_line.starts_with("POST /api/chat"));
+            let req_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(req_json["options"]["num_ctx"], 24576);
+            assert_eq!(req_json["stream"], true);
+            assert_eq!(req_json["think"], false);
+
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+            let frames = concat!(
+                "{\"model\":\"gemma4:31b\",\"message\":{\"thinking\":\"생각 중\"},\"done\":false}\n",
+                "{\"model\":\"gemma4:31b\",\"message\":{\"content\":\"안개가 피어올랐다.\"},\"done\":false}\n",
+                "{\"model\":\"gemma4:31b\",\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":210,\"eval_count\":34}\n"
+            );
+            sock.write_all(frames.as_bytes()).await.unwrap();
+        });
+
+        let provider = OllamaProvider::new(format!("http://{addr}")).unwrap();
+        let health = provider.health_check().await.unwrap();
+        assert_eq!(health.available_models, vec!["gemma4:31b"]);
+
+        let req = LlmRequest {
+            model: "gemma4:31b".to_string(),
+            messages: vec![ChatMessage::user("시작")],
+            sampling: SamplingPreset::prose(1024),
+            num_ctx: Some(24_576),
+            stop: Vec::new(),
+        };
+        let (tx, mut rx) = mpsc::channel(16);
+        let meta = provider
+            .generate_stream(req, tx, CancellationToken::new())
+            .await
+            .unwrap();
+
+        let mut prose = String::new();
+        let mut reasoning = String::new();
+        while let Some(c) = rx.recv().await {
+            if c.is_reasoning {
+                reasoning.push_str(&c.delta);
+            } else {
+                prose.push_str(&c.delta);
+            }
+        }
+
+        assert_eq!(prose, "안개가 피어올랐다.");
+        assert_eq!(reasoning, "생각 중");
+        assert_eq!(meta.finish_reason, "stop");
+        assert_eq!(meta.usage.unwrap().completion_tokens, 34);
+    }
+
+    #[derive(Debug, Deserialize, JsonSchema, PartialEq)]
+    struct OllamaStructOut {
+        accepted: bool,
+    }
+
+    #[tokio::test]
+    async fn ollama_structured_output_sends_format_schema() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (_, body) = read_http_request(&mut sock).await;
+            let req_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert!(req_json["format"]["properties"]["accepted"].is_object());
+            assert_eq!(req_json["options"]["num_ctx"], 16384);
+
+            let resp_body = serde_json::json!({
+                "model": "gemma4:31b",
+                "message": { "content": "{\"accepted\":true}" },
+                "done": true,
+                "done_reason": "stop",
+                "prompt_eval_count": 88,
+                "eval_count": 12
+            })
+            .to_string();
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let provider = OllamaProvider::new(format!("http://{addr}")).unwrap();
+        let req = LlmRequest {
+            model: "gemma4:31b".to_string(),
+            messages: vec![ChatMessage::user("검증")],
+            sampling: SamplingPreset::extraction(256),
+            num_ctx: Some(16_384),
+            stop: Vec::new(),
+        };
+
+        let (out, meta) = provider
+            .generate_structured::<OllamaStructOut>(req, "OllamaStructOut")
+            .await
+            .unwrap();
+        assert_eq!(out, OllamaStructOut { accepted: true });
+        assert_eq!(meta.usage.unwrap().prompt_tokens, 88);
+    }
+}
