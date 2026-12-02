@@ -1,0 +1,32 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+Cargo.lock
+
+# Local SQLite databases & journals
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Generated novel projects & local outputs
+/projects
+
+# Environment & secrets
+.env
+.env.*
+
+# IDE / OS files
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Agent workspace rules & Tauri generated schemas
+.agents/
+crates/desktop/gen/
