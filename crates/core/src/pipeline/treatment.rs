@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::{ModelProfile, SamplingPreset, MAX_CHAPTER_CHARS, MIN_CHAPTER_CHARS};
 use crate::db::models::{
@@ -77,6 +78,15 @@ pub async fn generate_treatments(
     ctx: &PipelineContext<'_>,
     project_id: i64,
 ) -> CoreResult<Vec<Chapter>> {
+    generate_treatments_cancellable(ctx, project_id, CancellationToken::new()).await
+}
+
+/// Cancellable variant of [`generate_treatments`] used by Desktop/Full-Auto pipelines.
+pub async fn generate_treatments_cancellable(
+    ctx: &PipelineContext<'_>,
+    project_id: i64,
+    cancel: CancellationToken,
+) -> CoreResult<Vec<Chapter>> {
     let project = ctx.db.get_project(project_id).await?;
     if project.synopsis_text.trim().is_empty() {
         return Err(CoreError::InvalidState(
@@ -109,6 +119,11 @@ pub async fn generate_treatments(
 
     let mut start = 1_i64;
     while start <= project.target_chapters {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled(format!(
+                "cancelled before treatment arc starting at chapter {start}"
+            )));
+        }
         let end = (start + batch_size - 1).min(project.target_chapters);
 
         let prompt = ctx.prompts.render(
@@ -156,7 +171,11 @@ pub async fn generate_treatments(
 
         let (batch, meta) = ctx
             .provider
-            .generate_structured::<ArcTreatmentBatch>(req, "ArcTreatmentBatch")
+            .generate_structured_cancellable::<ArcTreatmentBatch>(
+                req,
+                "ArcTreatmentBatch",
+                cancel.clone(),
+            )
             .await?;
 
         let _ = ctx

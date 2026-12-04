@@ -24,8 +24,14 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
-                    let _ = handle.emit("pipeline-event", &ev);
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            let _ = handle.emit("pipeline-event", &ev);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             });
             if let Some(window) = app.get_webview_window("main") {
@@ -44,6 +50,7 @@ pub fn run() {
             commands::run_treatments,
             commands::import_yaml_treatment,
             commands::run_draft,
+            commands::run_full_auto,
             commands::cancel_active_task,
             commands::run_overlap_audit,
             commands::run_proofread,

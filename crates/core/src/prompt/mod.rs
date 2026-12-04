@@ -12,6 +12,10 @@ use crate::error::{CoreError, CoreResult};
 
 const BUILTIN_TEMPLATES: &[(&str, &str)] = &[
     (
+        "title_slug.j2",
+        include_str!("../../../../prompts/title_slug.j2"),
+    ),
+    (
         "synopsis.j2",
         include_str!("../../../../prompts/synopsis.j2"),
     ),
@@ -124,9 +128,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_all_nine_builtin_templates() {
+    fn renders_all_ten_builtin_templates() {
         let engine = PromptEngine::new();
-        assert_eq!(engine.template_names().len(), 9);
+        assert_eq!(engine.template_names().len(), 10);
+
+        let ts = engine
+            .render(
+                "title_slug.j2",
+                json!({ "topic_prompt": "북부 관문의 비밀을 쫓는 판타지 미스터리" }),
+            )
+            .unwrap();
+        assert!(ts.contains("slug"));
 
         let syn = engine
             .render(

@@ -14,15 +14,16 @@ use narratide_core::db::Database;
 use narratide_core::events::{EventBus, PipelineEvent};
 use narratide_core::export::{export_project, ExportFormat};
 use narratide_core::llm::create_provider;
+use narratide_core::pipeline::auto::{run_full_auto_pipeline, FullAutoConfig};
 use narratide_core::pipeline::drafting::{draft_all_remaining, draft_chapter};
-use narratide_core::pipeline::overlap::{audit_project_overlaps, OverlapAuditOptions};
+use narratide_core::pipeline::overlap::{audit_project_overlaps_cancellable, OverlapAuditOptions};
 use narratide_core::pipeline::proofread::{
-    proofread_all_chapters, proofread_chapter, ProofreadConfig,
+    proofread_all_chapters_cancellable, proofread_chapter_cancellable, ProofreadConfig,
 };
 use narratide_core::pipeline::synopsis::{
-    create_project_workspace, generate_synopsis, sync_synopsis_from_file,
+    create_project_workspace, generate_synopsis, resolve_project_identity, sync_synopsis_from_file,
 };
-use narratide_core::pipeline::treatment::{generate_treatments, import_treatment_yaml};
+use narratide_core::pipeline::treatment::{generate_treatments_cancellable, import_treatment_yaml};
 use narratide_core::pipeline::PipelineContext;
 use narratide_core::prompt::PromptEngine;
 use narratide_core::storage::ProjectStorage;
@@ -95,9 +96,9 @@ enum Commands {
     /// Stage 1: Create a new novel project workspace with topic & persistent system prompt.
     Init {
         #[arg(long)]
-        slug: String,
+        slug: Option<String>,
         #[arg(long)]
-        title: String,
+        title: Option<String>,
         #[arg(long)]
         topic: Option<String>,
         #[arg(long)]
@@ -124,6 +125,21 @@ enum Commands {
         context_limit: u32,
         #[arg(long, default_value = "./projects")]
         workspace_dir: PathBuf,
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Automatically run Stages 1 through 6 end-to-end after initialization.
+        #[arg(long)]
+        full_auto: bool,
+    },
+
+    /// Run or resume Full-Auto pipeline (Stages 2 → 6) on an existing project.
+    Auto {
+        #[arg(long)]
+        project_dir: PathBuf,
+        #[arg(long)]
+        api_key: Option<String>,
+        #[arg(long)]
+        show_thinking: bool,
     },
 
     /// Show project stage, episode statuses, plot threads, and audit/revision counts.
@@ -239,6 +255,8 @@ async fn main() -> anyhow::Result<()> {
             model,
             context_limit,
             workspace_dir,
+            api_key,
+            full_auto,
         } => {
             let topic_prompt = read_inline_or_file(topic, topic_file, "topic")?;
             let system_prompt = match (system, system_file) {
@@ -250,29 +268,108 @@ async fn main() -> anyhow::Result<()> {
                 ProfileArg::Medium => ModelProfile::medium_gemma4_31b(),
                 ProfileArg::Large => ModelProfile::large(),
             };
+            let provider_kind: LlmProviderKind = provider.into();
+            let prompts = PromptEngine::new();
+            let cancel = install_ctrl_c_cancel();
+            let llm_provider = if title.as_deref().map(str::trim).unwrap_or("").is_empty()
+                || slug.as_deref().map(str::trim).unwrap_or("").is_empty()
+                || full_auto
+            {
+                Some(create_provider(provider_kind, &base_url, api_key.clone())?)
+            } else {
+                None
+            };
+
+            let identity = resolve_project_identity(
+                llm_provider.as_deref(),
+                &prompts,
+                &workspace_dir,
+                &model,
+                context_limit,
+                &topic_prompt,
+                title.as_deref(),
+                slug.as_deref(),
+                cancel.clone(),
+            )
+            .await?;
+
             let config = ProjectConfig {
-                slug: slug.clone(),
-                title,
+                slug: identity.slug.clone(),
+                title: identity.title,
                 target_chapters: chapters,
                 chapter_min_chars: min_chars,
                 chapter_max_chars: max_chars,
-                llm_provider: provider.into(),
+                llm_provider: provider_kind,
                 llm_base_url: base_url,
                 llm_model: model,
                 context_limit,
                 model_profile,
             };
-            let project_dir = workspace_dir.join(&slug);
+            let project_dir = workspace_dir.join(&identity.slug);
             let storage = ProjectStorage::new(&project_dir);
             let db = Database::connect(&storage.db_path()).await?;
             let project =
                 create_project_workspace(&db, &storage, &config, &topic_prompt, &system_prompt)
                     .await?;
-            println!("프로젝트 생성 완료: {} (id={})", project.title, project.id);
-            println!("작업 경로: {}", project_dir.display());
             println!(
-                "다음 단계: narratide synopsis --project-dir {}",
-                project_dir.display()
+                "프로젝트 생성 완료: {} (slug={}, id={})",
+                project.title, project.slug, project.id
+            );
+            println!("작업 경로: {}", project_dir.display());
+
+            if full_auto {
+                let events = EventBus::default();
+                let _printer = spawn_event_printer(&events, false);
+                let prov = llm_provider.expect("provider initialized for full_auto");
+                let ctx = PipelineContext {
+                    db: &db,
+                    storage: &storage,
+                    provider: prov.as_ref(),
+                    prompts: &prompts,
+                    events: &events,
+                };
+                let summary =
+                    run_full_auto_pipeline(&ctx, project.id, &FullAutoConfig::default(), cancel)
+                        .await?;
+                println!(
+                    "\nFull-Auto 완결: {} ({}편 집필, 퇴고 {}편, 내보내기 {:?})",
+                    summary.title,
+                    summary.chapters_drafted,
+                    summary.chapters_proofread,
+                    summary.exported_paths
+                );
+            } else {
+                println!(
+                    "다음 단계: narratide synopsis --project-dir {}",
+                    project_dir.display()
+                );
+            }
+        }
+        Commands::Auto {
+            project_dir,
+            api_key,
+            show_thinking,
+        } => {
+            let (db, storage, project, prompts, events) = load_project(&project_dir).await?;
+            let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)?;
+            let _printer = spawn_event_printer(&events, show_thinking);
+            let cancel = install_ctrl_c_cancel();
+            let ctx = PipelineContext {
+                db: &db,
+                storage: &storage,
+                provider: provider.as_ref(),
+                prompts: &prompts,
+                events: &events,
+            };
+            let summary =
+                run_full_auto_pipeline(&ctx, project.id, &FullAutoConfig::default(), cancel)
+                    .await?;
+            println!(
+                "\nFull-Auto 완결: {} ({}편 집필, 퇴고 {}편, 내보내기 {:?})",
+                summary.title,
+                summary.chapters_drafted,
+                summary.chapters_proofread,
+                summary.exported_paths
             );
         }
         Commands::Status { project_dir } => cmd_status(&project_dir).await?,
@@ -336,7 +433,8 @@ async fn main() -> anyhow::Result<()> {
                     .with_context(|| format!("failed to read YAML file {}", yaml_path.display()))?;
                 import_treatment_yaml(&ctx, project.id, &raw).await?
             } else {
-                generate_treatments(&ctx, project.id).await?
+                let cancel = install_ctrl_c_cancel();
+                generate_treatments_cancellable(&ctx, project.id, cancel).await?
             };
             println!(
                 "트리트먼트 {}편 저장 완료 -> {}",
@@ -418,7 +516,9 @@ async fn main() -> anyhow::Result<()> {
                 use_llm_semantic: !no_llm,
                 ..Default::default()
             };
-            let summary = audit_project_overlaps(&ctx, project.id, &opts).await?;
+            let cancel = install_ctrl_c_cancel();
+            let summary =
+                audit_project_overlaps_cancellable(&ctx, project.id, &opts, cancel).await?;
             println!(
                 "중복 검증 완료: 리포트 {}건, 중복 발견 {}건, 외국어 {}건, 메타기호 {}건\n리포트: {}",
                 summary.reports_created,
@@ -449,8 +549,10 @@ async fn main() -> anyhow::Result<()> {
                 min_retention_ratio: min_retention,
                 ..Default::default()
             };
+            let cancel = install_ctrl_c_cancel();
             if let Some(ch_num) = chapter {
-                let s = proofread_chapter(&ctx, project.id, ch_num, &cfg).await?;
+                let s =
+                    proofread_chapter_cancellable(&ctx, project.id, ch_num, &cfg, cancel).await?;
                 println!(
                     "{}편 퇴고 완료: 적용 {}건 / 가드레일 거부 {}건 / 보존율 {:.2} / 잔여 외국어 {}건\n저장: {}",
                     s.chapter_number,
@@ -461,7 +563,8 @@ async fn main() -> anyhow::Result<()> {
                     s.revised_path.display()
                 );
             } else if all {
-                let list = proofread_all_chapters(&ctx, project.id, &cfg).await?;
+                let list =
+                    proofread_all_chapters_cancellable(&ctx, project.id, &cfg, cancel).await?;
                 println!("총 {}편 퇴고 완료", list.len());
             } else {
                 bail!("--chapter N 또는 --all 중 하나를 지정하세요.");
@@ -615,7 +718,12 @@ fn read_inline_or_file(
 fn spawn_event_printer(events: &EventBus, show_thinking: bool) -> tokio::task::JoinHandle<()> {
     let mut rx = events.subscribe();
     tokio::spawn(async move {
-        while let Ok(ev) = rx.recv().await {
+        loop {
+            let ev = match rx.recv().await {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
             match ev {
                 PipelineEvent::StageStarted { message, .. } => {
                     println!("\n==> {message}");

@@ -1,5 +1,6 @@
 //! 5-stage novel generation, overlap auditing, and surgical proofreading pipeline.
 
+pub mod auto;
 pub mod drafting;
 pub mod overlap;
 pub mod proofread;

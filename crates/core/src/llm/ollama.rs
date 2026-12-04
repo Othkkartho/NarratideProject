@@ -25,6 +25,7 @@ pub struct OllamaProvider {
 }
 
 const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_JSON_REASONING_CHARS: usize = 6_000;
 
 impl OllamaProvider {
     /// Creates an Ollama provider pointing at `base_url` (typically `http://127.0.0.1:11434`).
@@ -60,6 +61,7 @@ impl OllamaProvider {
         let mut prose_acc = String::new();
         let mut cancelled = false;
         let mut aborted_runaway = false;
+        let mut last_delta_at = Instant::now();
 
         'outer: loop {
             let next_item = tokio::select! {
@@ -107,6 +109,7 @@ impl OllamaProvider {
                 if let Some(msg) = frame.message {
                     if let Some(t_delta) = msg.thinking {
                         if !t_delta.is_empty() {
+                            last_delta_at = Instant::now();
                             reasoning_acc.push_str(&t_delta);
                             if let Some(sender) = &tx {
                                 let _ = sender
@@ -115,10 +118,19 @@ impl OllamaProvider {
                                         is_reasoning: true,
                                     })
                                     .await;
+                            } else if reasoning_acc.chars().count() > MAX_JSON_REASONING_CHARS
+                                || detect_json_runaway(&reasoning_acc).is_some()
+                            {
+                                tracing::warn!("aborting runaway reasoning in JSON NDJSON stream");
+                                aborted_runaway = true;
+                                break 'outer;
                             }
                         }
                     }
                     if let Some(c_delta) = msg.content {
+                        if !c_delta.is_empty() {
+                            last_delta_at = Instant::now();
+                        }
                         for sc in splitter.push(&c_delta) {
                             if sc.is_reasoning {
                                 reasoning_acc.push_str(&sc.delta);
@@ -128,6 +140,16 @@ impl OllamaProvider {
                             if let Some(sender) = &tx {
                                 if sender.send(sc).await.is_err() {
                                     cancelled = true;
+                                    break 'outer;
+                                }
+                            } else if sc.is_reasoning {
+                                if reasoning_acc.chars().count() > MAX_JSON_REASONING_CHARS
+                                    || detect_json_runaway(&reasoning_acc).is_some()
+                                {
+                                    tracing::warn!(
+                                        "aborting runaway inline reasoning in JSON NDJSON stream"
+                                    );
+                                    aborted_runaway = true;
                                     break 'outer;
                                 }
                             } else if let Some(reason) = detect_json_runaway(&prose_acc) {
@@ -156,6 +178,13 @@ impl OllamaProvider {
                     }
                     break 'outer;
                 }
+            }
+
+            if last_delta_at.elapsed() >= STREAM_CHUNK_IDLE_TIMEOUT {
+                return Err(CoreError::LlmStream(format!(
+                    "Ollama NDJSON stream produced no content/done frame for {}s",
+                    STREAM_CHUNK_IDLE_TIMEOUT.as_secs()
+                )));
             }
         }
 
@@ -306,8 +335,19 @@ impl LlmProvider for OllamaProvider {
     async fn generate_json_raw(
         &self,
         req: LlmRequest,
+        schema_name: &str,
+        json_schema: serde_json::Value,
+    ) -> CoreResult<(String, LlmResponseMeta)> {
+        self.generate_json_raw_cancellable(req, schema_name, json_schema, CancellationToken::new())
+            .await
+    }
+
+    async fn generate_json_raw_cancellable(
+        &self,
+        req: LlmRequest,
         _schema_name: &str,
         json_schema: serde_json::Value,
+        cancel: CancellationToken,
     ) -> CoreResult<(String, LlmResponseMeta)> {
         let started = Instant::now();
         let url = format!("{}/api/chat", self.base_url);
@@ -329,13 +369,20 @@ impl LlmProvider for OllamaProvider {
             think: (!req.sampling.enable_thinking).then_some(false),
         };
 
-        let resp = self
+        let request_builder = self
             .client
             .post(&url)
             .header(CONTENT_TYPE, "application/json")
-            .json(&body)
-            .send()
-            .await?;
+            .json(&body);
+
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(CoreError::Cancelled(
+                    "LLM structured request cancelled".to_string(),
+                ));
+            }
+            res = request_builder.send() => res?,
+        };
 
         let status = resp.status();
         if !status.is_success() {
@@ -356,17 +403,24 @@ impl LlmProvider for OllamaProvider {
             });
 
         if is_ndjson {
-            return Self::consume_ndjson_response(
-                resp,
-                req.model,
-                started,
-                None,
-                CancellationToken::new(),
-            )
-            .await;
+            let (prose, meta) =
+                Self::consume_ndjson_response(resp, req.model, started, None, cancel).await?;
+            if meta.finish_reason == "cancelled" {
+                return Err(CoreError::Cancelled(
+                    "LLM structured stream cancelled".to_string(),
+                ));
+            }
+            return Ok((prose, meta));
         }
 
-        let frame: OllamaChatFrame = resp.json().await?;
+        let frame: OllamaChatFrame = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(CoreError::Cancelled(
+                    "LLM structured response cancelled".to_string(),
+                ));
+            }
+            res = resp.json() => res?,
+        };
         let msg = frame.message.ok_or_else(|| {
             CoreError::LlmStream("missing message in Ollama response".to_string())
         })?;

@@ -1,11 +1,13 @@
-//! Stage 1 & 2: Project workspace creation, synopsis generation, and file sync.
+//! Stage 1 & 2: Project workspace creation, auto title/slug resolution, synopsis generation, and file sync.
+
+use std::path::Path;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{ModelProfile, ProjectConfig, SamplingPreset};
+use crate::config::{validate_slug, ModelProfile, ProjectConfig, SamplingPreset};
 use crate::db::models::{
     DynamicCharacterState, NewCharacter, NewGenerationRun, NewPlotThread, NewProject,
     PlotThreadStatus, Project, ProjectStage, SynopsisUpdate,
@@ -14,9 +16,223 @@ use crate::db::Database;
 use crate::error::{CoreError, CoreResult};
 use crate::events::PipelineEvent;
 use crate::llm::watchdog::WatchdogConfig;
-use crate::llm::{stream_with_watchdog, ChatMessage, LlmProviderExt, LlmRequest};
+use crate::llm::{stream_with_watchdog, ChatMessage, LlmProvider, LlmProviderExt, LlmRequest};
 use crate::pipeline::PipelineContext;
+use crate::prompt::PromptEngine;
 use crate::storage::ProjectStorage;
+
+/// Auto-generated novel title and filesystem slug returned by `title_slug.j2`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GeneratedProjectIdentity {
+    pub title: String,
+    pub slug: String,
+}
+
+/// Normalizes an arbitrary string into a safe lowercase ASCII slug (`a-z`, `0-9`, `-`, `_`).
+pub fn sanitize_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if ch == '_' {
+            if !out.is_empty() && !prev_sep {
+                out.push('_');
+                prev_sep = true;
+            }
+        } else if (ch.is_whitespace() || matches!(ch, '-' | '/' | '.' | ':' | ','))
+            && !out.is_empty()
+            && !prev_sep
+        {
+            out.push('-');
+            prev_sep = true;
+        }
+    }
+
+    let trimmed = out.trim_matches(|c| c == '-' || c == '_');
+    let mut bounded: String = trimmed.chars().take(56).collect();
+    while bounded.ends_with(['-', '_']) {
+        bounded.pop();
+    }
+    bounded
+}
+
+/// Ensures `base_slug` does not collide with an existing directory inside `workspace_dir`.
+pub fn ensure_unique_slug(workspace_dir: &Path, base_slug: &str) -> String {
+    let clean = sanitize_slug(base_slug);
+    let base = if clean.is_empty() {
+        "novel-project".to_string()
+    } else {
+        clean
+    };
+
+    if !workspace_dir.join(&base).exists() {
+        return base;
+    }
+
+    let prefix: String = base.chars().take(50).collect();
+    let prefix = prefix.trim_end_matches(['-', '_']);
+    let prefix = if prefix.is_empty() { "novel" } else { prefix };
+
+    for idx in 2..=9999 {
+        let candidate = format!("{prefix}-{idx}");
+        if !workspace_dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{prefix}-{}", &ProjectStorage::sha256_hex(&base)[..6])
+}
+
+/// Deterministic fallback that derives a Korean title and ASCII slug directly from `topic_prompt`.
+pub fn fallback_identity_from_topic(
+    topic_prompt: &str,
+    requested_title: Option<&str>,
+    requested_slug: Option<&str>,
+) -> GeneratedProjectIdentity {
+    let title = match requested_title.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => t.to_string(),
+        None => {
+            let first_clause = topic_prompt
+                .split(['\n', '.', '!', '?'])
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .unwrap_or("");
+            let shortened: String = first_clause.chars().take(24).collect();
+            let shortened = shortened.trim();
+            if shortened.is_empty() {
+                "무제 소설".to_string()
+            } else {
+                shortened.to_string()
+            }
+        }
+    };
+
+    let slug = match requested_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let clean = sanitize_slug(s);
+            if clean.is_empty() {
+                format!("novel-{}", &ProjectStorage::sha256_hex(topic_prompt)[..6])
+            } else {
+                clean
+            }
+        }
+        None => {
+            let ascii_slug = sanitize_slug(topic_prompt);
+            if ascii_slug.len() >= 3 {
+                ascii_slug
+            } else {
+                format!("novel-{}", &ProjectStorage::sha256_hex(topic_prompt)[..6])
+            }
+        }
+    };
+
+    GeneratedProjectIdentity { title, slug }
+}
+
+/// Resolves project `title` and `slug`: uses user-supplied values if both are provided,
+/// or generates missing ones from `topic_prompt` via LLM (`title_slug.j2`) with deterministic fallback.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_project_identity(
+    provider: Option<&dyn LlmProvider>,
+    prompts: &PromptEngine,
+    workspace_dir: &Path,
+    model: &str,
+    context_limit: u32,
+    topic_prompt: &str,
+    requested_title: Option<&str>,
+    requested_slug: Option<&str>,
+    cancel: CancellationToken,
+) -> CoreResult<GeneratedProjectIdentity> {
+    let req_title = requested_title.map(str::trim).filter(|s| !s.is_empty());
+    let req_slug = requested_slug.map(str::trim).filter(|s| !s.is_empty());
+
+    if let (Some(title), Some(slug)) = (req_title, req_slug) {
+        validate_slug(slug)?;
+        return Ok(GeneratedProjectIdentity {
+            title: title.to_string(),
+            slug: slug.to_string(),
+        });
+    }
+
+    if topic_prompt.trim().is_empty() {
+        return Err(CoreError::Validation(
+            "topic_prompt cannot be empty".to_string(),
+        ));
+    }
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled(
+            "project identity generation cancelled".to_string(),
+        ));
+    }
+
+    let mut llm_identity: Option<GeneratedProjectIdentity> = None;
+    if let Some(prov) = provider {
+        let prompt = prompts.render("title_slug.j2", json!({ "topic_prompt": topic_prompt }))?;
+        let req = LlmRequest {
+            model: model.to_string(),
+            messages: vec![
+                ChatMessage::system(
+                    "당신은 한국어 소설 제목과 영문 슬러그를 JSON으로 생성하는 편집자입니다.",
+                ),
+                ChatMessage::user(prompt),
+            ],
+            sampling: SamplingPreset::extraction(256),
+            num_ctx: Some(context_limit),
+            stop: Vec::new(),
+        };
+
+        match prov
+            .generate_structured_cancellable::<GeneratedProjectIdentity>(
+                req,
+                "GeneratedProjectIdentity",
+                cancel,
+            )
+            .await
+        {
+            Ok((gen, _)) => llm_identity = Some(gen),
+            Err(err @ CoreError::Cancelled(_)) => return Err(err),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "auto title/slug LLM generation failed; using deterministic fallback"
+                );
+            }
+        }
+    }
+
+    let fallback = fallback_identity_from_topic(topic_prompt, req_title, req_slug);
+
+    let title = req_title
+        .map(ToString::to_string)
+        .or_else(|| {
+            llm_identity
+                .as_ref()
+                .map(|g| {
+                    g.title
+                        .trim()
+                        .trim_matches(['"', '\'', '“', '”'])
+                        .to_string()
+                })
+                .filter(|t| !t.is_empty())
+        })
+        .unwrap_or(fallback.title);
+
+    let slug = if let Some(explicit_slug) = req_slug {
+        validate_slug(explicit_slug)?;
+        explicit_slug.to_string()
+    } else {
+        let raw_slug = llm_identity
+            .as_ref()
+            .map(|g| sanitize_slug(&g.slug))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback.slug);
+        ensure_unique_slug(workspace_dir, &raw_slug)
+    };
+
+    Ok(GeneratedProjectIdentity { title, slug })
+}
 
 /// Structured synopsis entity payload extracted via `synopsis_extract.j2`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -172,14 +388,34 @@ pub async fn generate_synopsis(
             elapsed_ms: out.meta.elapsed_ms as i64,
             finish_reason: out.meta.finish_reason.clone(),
             aborted_repetition: out.repetition_aborted,
-            error_message: out.abort_reason.unwrap_or_default(),
+            error_message: out.abort_reason.clone().unwrap_or_default(),
         })
         .await;
 
-    // Persist the raw synopsis text immediately so it is never lost if extraction fails.
+    // Persist the raw synopsis text immediately so it is never lost.
     let _ = ctx.storage.write_synopsis(&out.prose, None)?;
 
-    let updated = extract_and_persist_synopsis(ctx, &project, &out.prose).await?;
+    if out.repetition_aborted {
+        ctx.events.emit(PipelineEvent::RepetitionWarning {
+            chapter_number: 0,
+            beat_order: 0,
+            reason: out
+                .abort_reason
+                .clone()
+                .unwrap_or_else(|| "streaming repetition watchdog triggered".to_string()),
+            retry_attempt: 1,
+        });
+    }
+
+    if out.prose.trim().is_empty() {
+        return Err(CoreError::LlmStream(
+            "synopsis generation produced empty prose".to_string(),
+        ));
+    }
+
+    // Parse and persist metadata deterministically without a secondary LLM JSON call,
+    // preventing Stage 2 infinite JSON loops on local quantized models.
+    let updated = persist_synopsis_text(ctx.db, ctx.storage, &project, &out.prose).await?;
     ctx.db
         .update_project_stage(project.id, ProjectStage::SynopsisReview)
         .await?;
@@ -191,8 +427,28 @@ pub async fn generate_synopsis(
     ctx.db.get_project(updated.id).await
 }
 
-/// Checks if the user manually edited `01_synopsis/synopsis.txt`; if so, re-extracts
-/// structured entities and updates SQLite. Returns `true` if changes were synced.
+/// Saves a user-edited synopsis directly to `01_synopsis/synopsis.txt` and updates SQLite
+/// deterministically without calling an LLM.
+pub async fn save_synopsis_direct(
+    db: &Database,
+    storage: &ProjectStorage,
+    project_id: i64,
+    synopsis_text: &str,
+) -> CoreResult<Project> {
+    let project = db.get_project(project_id).await?;
+    let updated = persist_synopsis_text(db, storage, &project, synopsis_text).await?;
+    if matches!(
+        updated.current_stage,
+        ProjectStage::TopicSetup | ProjectStage::SynopsisGen
+    ) {
+        db.update_project_stage(project.id, ProjectStage::SynopsisReview)
+            .await?;
+    }
+    db.get_project(project.id).await
+}
+
+/// Checks if the user manually edited `01_synopsis/synopsis.txt`; if so, deterministically
+/// parses metadata and updates SQLite. Returns `true` if changes were synced.
 pub async fn sync_synopsis_from_file(
     ctx: &PipelineContext<'_>,
     project_id: i64,
@@ -205,59 +461,22 @@ pub async fn sync_synopsis_from_file(
         return Ok(false);
     };
 
-    extract_and_persist_synopsis(ctx, &project, &edited_text).await?;
+    persist_synopsis_text(ctx.db, ctx.storage, &project, &edited_text).await?;
     Ok(true)
 }
 
-async fn extract_and_persist_synopsis(
-    ctx: &PipelineContext<'_>,
+async fn persist_synopsis_text(
+    db: &Database,
+    storage: &ProjectStorage,
     project: &Project,
     synopsis_text: &str,
 ) -> CoreResult<Project> {
-    let profile: ModelProfile = serde_json::from_str(&project.model_profile_json)?;
-    let extract_prompt = ctx.prompts.render(
-        "synopsis_extract.j2",
-        json!({ "synopsis_text": synopsis_text }),
-    )?;
-
-    let req = LlmRequest {
-        model: project.llm_model.clone(),
-        messages: vec![
-            ChatMessage::system(
-                "당신은 한국어 소설 설정에서 정확한 JSON 구조만 추출하는 분석기입니다.",
-            ),
-            ChatMessage::user(extract_prompt),
-        ],
-        sampling: SamplingPreset::extraction(profile.safe_output_tokens.min(2048)),
-        num_ctx: Some(project.context_limit as u32),
-        stop: Vec::new(),
-    };
-
-    let extracted = match ctx
-        .provider
-        .generate_structured::<SynopsisExtraction>(req, "SynopsisExtraction")
-        .await
-    {
-        Ok((ext, _)) => ext,
-        Err(
-            CoreError::StructuredParseFailed { last_error, .. } | CoreError::LlmStream(last_error),
-        ) => {
-            tracing::warn!(
-                error = %last_error,
-                "LLM structured synopsis extraction failed; falling back to deterministic markdown parser"
-            );
-            parse_synopsis_markdown_fallback(synopsis_text)
-        }
-        Err(err) => return Err(err),
-    };
+    let extracted = parse_synopsis_markdown(synopsis_text);
 
     let structured_json = serde_json::to_string_pretty(&extracted)?;
-    let synopsis_hash = ctx
-        .storage
-        .write_synopsis(synopsis_text, Some(&structured_json))?;
+    let synopsis_hash = storage.write_synopsis(synopsis_text, Some(&structured_json))?;
 
-    let updated_project = ctx
-        .db
+    let updated_project = db
         .update_project_synopsis(
             project.id,
             &SynopsisUpdate {
@@ -279,30 +498,28 @@ async fn extract_and_persist_synopsis(
             current_goal: ch.initial_goal,
             ..Default::default()
         };
-        ctx.db
-            .upsert_character(&NewCharacter {
-                project_id: project.id,
-                name: ch.name,
-                role: ch.role,
-                static_profile: ch.static_profile,
-                dynamic_state_json: serde_json::to_string(&dyn_state)?,
-                last_updated_chapter: 0,
-            })
-            .await?;
+        db.upsert_character(&NewCharacter {
+            project_id: project.id,
+            name: ch.name,
+            role: ch.role,
+            static_profile: ch.static_profile,
+            dynamic_state_json: serde_json::to_string(&dyn_state)?,
+            last_updated_chapter: 0,
+        })
+        .await?;
     }
 
-    let existing_threads = ctx.db.list_all_plot_threads(project.id).await?;
+    let existing_threads = db.list_all_plot_threads(project.id).await?;
     for thread in extracted.initial_plot_threads {
         if !existing_threads.iter().any(|t| t.title == thread.title) {
-            ctx.db
-                .create_plot_thread(&NewPlotThread {
-                    project_id: project.id,
-                    title: thread.title,
-                    description: thread.description,
-                    introduced_chapter: 0,
-                    status: PlotThreadStatus::Open,
-                })
-                .await?;
+            db.create_plot_thread(&NewPlotThread {
+                project_id: project.id,
+                title: thread.title,
+                description: thread.description,
+                introduced_chapter: 0,
+                status: PlotThreadStatus::Open,
+            })
+            .await?;
         }
     }
 
@@ -319,8 +536,14 @@ enum SynopsisSection {
     Style,
 }
 
-/// Deterministic markdown parser used as a resilience fallback when quantized local models
-/// fail structured JSON extraction on long synopsis documents.
+/// Deterministic markdown parser that extracts genre, POV, style guide, worldbuilding,
+/// characters, and plot threads directly from a Korean synopsis document.
+pub fn parse_synopsis_markdown(synopsis_text: &str) -> SynopsisExtraction {
+    parse_synopsis_markdown_fallback(synopsis_text)
+}
+
+/// Deterministic markdown parser used to extract structured metadata from synopsis documents
+/// without invoking a secondary LLM extraction loop.
 pub fn parse_synopsis_markdown_fallback(synopsis_text: &str) -> SynopsisExtraction {
     let mut worldbuilding_lines = Vec::new();
     let mut character_lines = Vec::new();
@@ -338,6 +561,16 @@ pub fn parse_synopsis_markdown_fallback(synopsis_text: &str) -> SynopsisExtracti
 
         if let Some(sec) = detect_synopsis_section(trimmed) {
             current = sec;
+            if let Some(inline_val) = split_inline_section_value(trimmed) {
+                match current {
+                    SynopsisSection::Worldbuilding => worldbuilding_lines.push(inline_val),
+                    SynopsisSection::Characters => character_lines.push(inline_val),
+                    SynopsisSection::Events => plot_lines.push(inline_val),
+                    SynopsisSection::Pov => pov_lines.push(inline_val),
+                    SynopsisSection::Style => style_lines.push(inline_val),
+                    SynopsisSection::None => {}
+                }
+            }
             continue;
         }
 
@@ -405,6 +638,16 @@ fn detect_synopsis_section(trimmed: &str) -> Option<SynopsisSection> {
         Some(SynopsisSection::Style)
     } else {
         None
+    }
+}
+
+fn split_inline_section_value(trimmed: &str) -> Option<String> {
+    let (_, rest) = trimmed.split_once([':', '：'])?;
+    let val = rest.trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
     }
 }
 
@@ -485,6 +728,30 @@ fn parse_character_bullets(lines: &[String]) -> Vec<ExtractedCharacter> {
         ch.static_profile = ch.static_profile.trim().to_string();
         if ch.static_profile.is_empty() {
             ch.static_profile = ch.role.clone();
+        }
+    }
+
+    if chars.is_empty() {
+        for raw in lines {
+            let trimmed = strip_bullet(raw.trim());
+            let trimmed = trimmed.trim_end_matches('.');
+            if trimmed.contains(':') || trimmed.contains('：') {
+                continue;
+            }
+            for token in trimmed.split([',', '·']) {
+                let name = token.trim();
+                if !name.is_empty() && name.chars().count() <= 16 {
+                    chars.push(ExtractedCharacter {
+                        name: name.to_string(),
+                        role: "주요 인물".to_string(),
+                        static_profile: "주요 인물".to_string(),
+                        initial_location: String::new(),
+                        initial_condition: String::new(),
+                        initial_inventory: Vec::new(),
+                        initial_goal: String::new(),
+                    });
+                }
+            }
         }
     }
     chars
@@ -588,5 +855,123 @@ mod tests {
         assert_eq!(extracted.characters[1].name, "세라");
         assert_eq!(extracted.characters[2].name, "설영");
         assert_eq!(extracted.initial_plot_threads.len(), 2);
+    }
+
+    #[test]
+    fn markdown_parser_handles_inline_sections_and_comma_characters() {
+        let inline = "1. 배경 설정: 만년설이 덮인 북부 변경.\n2. 인물 설정: 강민호, 이서연.\n3. 사건 설정: 고대 봉인.\n4. 시점(POV): 3인칭 제한.\n5. 문체 가이드: 간결체.";
+        let parsed = parse_synopsis_markdown(inline);
+        assert!(parsed.worldbuilding.contains("북부 변경"));
+        assert_eq!(parsed.pov, "3인칭 제한.");
+        assert_eq!(parsed.style_guide, "간결체.");
+        assert_eq!(parsed.characters.len(), 2);
+        assert_eq!(parsed.characters[0].name, "강민호");
+        assert_eq!(parsed.characters[1].name, "이서연");
+    }
+
+    #[test]
+    fn sanitizes_slug_and_generates_deterministic_fallback_identity() {
+        assert_eq!(sanitize_slug("Winter Gate: 2026!"), "winter-gate-2026");
+        assert_eq!(sanitize_slug("한글만 있는 제목"), "");
+
+        let id = fallback_identity_from_topic(
+            "만년설이 내리는 북부 관문에서 사라진 수비대의 비밀을 추적한다.",
+            None,
+            None,
+        );
+        assert!(id.title.contains("만년설이 내리는"));
+        assert!(validate_slug(&id.slug).is_ok());
+        assert!(id.slug.starts_with("novel-"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("winter-gate")).unwrap();
+        assert_eq!(
+            ensure_unique_slug(tmp.path(), "winter-gate"),
+            "winter-gate-2"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_project_identity_uses_llm_and_avoids_call_when_explicit() {
+        struct MockIdentityLlm(std::sync::atomic::AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl LlmProvider for MockIdentityLlm {
+            async fn generate_stream(
+                &self,
+                _req: LlmRequest,
+                _tx: tokio::sync::mpsc::Sender<crate::llm::StreamChunk>,
+                _cancel: CancellationToken,
+            ) -> CoreResult<crate::llm::LlmResponseMeta> {
+                unreachable!()
+            }
+
+            async fn generate_json_raw(
+                &self,
+                _req: LlmRequest,
+                _schema_name: &str,
+                _json_schema: serde_json::Value,
+            ) -> CoreResult<(String, crate::llm::LlmResponseMeta)> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok((
+                    r#"{"title":"백야의 종탑","slug":"White Tower Night"}"#.to_string(),
+                    crate::llm::LlmResponseMeta {
+                        model: "mock".to_string(),
+                        finish_reason: "stop".to_string(),
+                        usage: None,
+                        elapsed_ms: 5,
+                        reasoning_text: String::new(),
+                    },
+                ))
+            }
+
+            async fn health_check(&self) -> CoreResult<crate::llm::ProviderHealth> {
+                unreachable!()
+            }
+
+            async fn list_models(&self) -> CoreResult<Vec<crate::llm::ModelInfo>> {
+                unreachable!()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let prompts = PromptEngine::new();
+        let mock = MockIdentityLlm(std::sync::atomic::AtomicUsize::new(0));
+
+        // Explicit title & slug -> 0 LLM calls.
+        let explicit = resolve_project_identity(
+            Some(&mock),
+            &prompts,
+            tmp.path(),
+            "mock",
+            8192,
+            "주제",
+            Some("사용자 제목"),
+            Some("custom-slug"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(explicit.title, "사용자 제목");
+        assert_eq!(explicit.slug, "custom-slug");
+        assert_eq!(mock.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Blank title & slug -> 1 LLM call + sanitized slug.
+        let generated = resolve_project_identity(
+            Some(&mock),
+            &prompts,
+            tmp.path(),
+            "mock",
+            8192,
+            "북부 종탑 미스터리",
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(generated.title, "백야의 종탑");
+        assert_eq!(generated.slug, "white-tower-night");
+        assert_eq!(mock.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

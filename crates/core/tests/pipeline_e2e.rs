@@ -16,13 +16,14 @@ use narratide_core::llm::openai_compat::OpenAiCompatProvider;
 use narratide_core::llm::{
     LlmProvider, LlmRequest, LlmResponseMeta, ModelInfo, ProviderHealth, StreamChunk, TokenUsage,
 };
+use narratide_core::pipeline::auto::{run_full_auto_pipeline, FullAutoConfig};
 use narratide_core::pipeline::drafting::{draft_all_remaining, draft_chapter};
 use narratide_core::pipeline::overlap::{audit_project_overlaps, OverlapAuditOptions};
 use narratide_core::pipeline::proofread::{
     proofread_all_chapters, proofread_chapter, ProofreadConfig,
 };
 use narratide_core::pipeline::synopsis::{
-    create_project_workspace, generate_synopsis, sync_synopsis_from_file,
+    create_project_workspace, generate_synopsis, resolve_project_identity, sync_synopsis_from_file,
 };
 use narratide_core::pipeline::treatment::{generate_treatments, import_treatment_yaml};
 use narratide_core::pipeline::PipelineContext;
@@ -174,36 +175,14 @@ impl LlmProvider for MockNovelLlm {
             .unwrap_or("");
 
         let json_body = match schema_name {
-            "SynopsisExtraction" => serde_json::json!({
-                "genre": "북부 미스터리 판타지",
-                "pov": "3인칭 제한 시점",
-                "style_guide": "간결하고 감각적인 문체",
-                "worldbuilding": "만년설이 덮인 북부 변경",
-                "characters": [
-                    {
-                        "name": "강민호",
-                        "role": "주인공",
-                        "static_profile": "과묵한 전직 기사",
-                        "initial_location": "여관",
-                        "initial_condition": "양호",
-                        "initial_inventory": ["강철 검"],
-                        "initial_goal": "봉인의 단서 추적"
-                    },
-                    {
-                        "name": "이서연",
-                        "role": "조력자",
-                        "static_profile": "고문서 기록관",
-                        "initial_location": "서고",
-                        "initial_condition": "양호",
-                        "initial_inventory": ["해독 일지"],
-                        "initial_goal": "인장 해독"
-                    }
-                ],
-                "initial_plot_threads": [
-                    { "title": "녹슨 열쇠의 문양", "description": "사라진 가문 인장과 일치" }
-                ]
+            "GeneratedProjectIdentity" => serde_json::json!({
+                "title": "백야의 관문",
+                "slug": "white-night-gate"
             })
             .to_string(),
+            "SynopsisExtraction" => {
+                panic!("Stage 2 must parse synopsis deterministically without calling SynopsisExtraction");
+            }
             "ArcTreatmentBatch" => {
                 // Parse requested start/end from prompt line "X편 ~ Y편".
                 let (start, end) = parse_arc_range(user_prompt).unwrap_or((1, 3));
@@ -580,6 +559,78 @@ chapters:
     assert!(import_treatment_yaml(&ctx, project.id, invalid_yaml)
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn full_auto_with_auto_title_slug_e2e() {
+    let ws = tempdir().unwrap();
+    let prompts = PromptEngine::new();
+    let events = EventBus::default();
+    let mock = MockNovelLlm::default();
+
+    let identity = resolve_project_identity(
+        Some(&mock),
+        &prompts,
+        ws.path(),
+        "mock-gemma4-31b",
+        24_576,
+        "만년설이 내리는 북부 관문에서 사라진 수비대의 비밀을 쫓는 이야기",
+        None,
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(identity.title, "백야의 관문");
+    assert_eq!(identity.slug, "white-night-gate");
+
+    let mut config = ProjectConfig::default_gemma4_31b(identity.slug, identity.title);
+    config.target_chapters = 3;
+    config.chapter_min_chars = 2500;
+    config.chapter_max_chars = 3500;
+    config.model_profile = ModelProfile::small();
+
+    let project_dir = ws.path().join(&config.slug);
+    let storage = ProjectStorage::new(&project_dir);
+    let db = Database::connect(&storage.db_path()).await.unwrap();
+    let project = create_project_workspace(
+        &db,
+        &storage,
+        &config,
+        "만년설이 내리는 북부 관문에서 사라진 수비대의 비밀을 쫓는 이야기",
+        "한국어 판타지 작가 시스템 규칙",
+    )
+    .await
+    .unwrap();
+
+    let ctx = PipelineContext {
+        db: &db,
+        storage: &storage,
+        provider: &mock,
+        prompts: &prompts,
+        events: &events,
+    };
+
+    let auto_res = run_full_auto_pipeline(
+        &ctx,
+        project.id,
+        &FullAutoConfig::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(auto_res.title, "백야의 관문");
+    assert_eq!(auto_res.slug, "white-night-gate");
+    assert_eq!(auto_res.chapters_drafted, 3);
+    assert_eq!(auto_res.chapters_proofread, 3);
+    assert_eq!(auto_res.exported_paths.len(), 2);
+
+    let done_proj = db.get_project(project.id).await.unwrap();
+    assert_eq!(done_proj.current_stage, ProjectStage::Completed);
+    for p in &auto_res.exported_paths {
+        assert!(std::path::Path::new(p).is_file());
+    }
 }
 
 #[tokio::test]

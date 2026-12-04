@@ -229,21 +229,40 @@ fn slice_outer_json(text: &str) -> Option<&str> {
 
 /// Detects runaway JSON string or whitespace repetition loops during structured streaming.
 pub fn detect_json_runaway(text: &str) -> Option<&'static str> {
+    let total_chars = text.chars().count();
+    if total_chars > 60_000 {
+        return Some("JSON response exceeded 60,000 chars safety ceiling");
+    }
+
+    let trailing_ws = text.chars().rev().take_while(|c| c.is_whitespace()).count();
+    if trailing_ws >= 40 {
+        return Some("JSON trailing whitespace runaway (>= 40 chars)");
+    }
+
     let trailing_line = text.rsplit('\n').next().unwrap_or(text);
     if trailing_line.chars().count() > 700 {
         return Some("JSON line exceeded 700 chars without newline");
     }
 
-    let total_chars = text.chars().count();
-    if total_chars < 64 {
+    if total_chars < 24 {
         return None;
     }
 
-    let skip = total_chars.saturating_sub(160);
+    let skip = total_chars.saturating_sub(360);
     let tail_chars: Vec<char> = text.chars().skip(skip).collect();
     let len = tail_chars.len();
 
-    for k in 12..=40 {
+    for k in 2..=11 {
+        if len < k * 8 {
+            break;
+        }
+        let pat = &tail_chars[len - k..len];
+        if (1..8).all(|step| tail_chars[len - (step + 1) * k..len - step * k] == *pat) {
+            return Some("consecutive 8x short JSON token loop detected");
+        }
+    }
+
+    for k in 12..=80 {
         if len < k * 4 {
             break;
         }
@@ -328,5 +347,11 @@ Here is the JSON result:
 
         let block_loop = format!("{{\"text\":\"{}", "반복되는 문구 패턴입니다. ".repeat(4));
         assert!(detect_json_runaway(&block_loop).is_some());
+
+        let short_loop = format!("{{\"items\":[{}", "\",\n  \"".repeat(8));
+        assert!(detect_json_runaway(&short_loop).is_some());
+
+        let ws_loop = format!("{{\"a\":1{}", " ".repeat(42));
+        assert!(detect_json_runaway(&ws_loop).is_some());
     }
 }
