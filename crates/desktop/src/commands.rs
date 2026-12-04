@@ -1,7 +1,7 @@
 //! Tauri IPC commands and testable service functions wrapping `narratide-core`.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use narratide_core::config::{
     LlmProviderKind, ModelProfile, ProjectConfig, DEFAULT_CHAPTER_MAX_CHARS,
@@ -11,23 +11,25 @@ use narratide_core::db::models::{
     Chapter, Character, OverlapReport, PatchStatus, PlotThread, Project, RevisionPatch,
 };
 use narratide_core::db::Database;
-use narratide_core::events::EventBus;
+use narratide_core::events::{EventBus, PipelineEvent};
 use narratide_core::export::{export_project, ExportFormat};
-use narratide_core::llm::{create_provider, ProviderHealth};
+use narratide_core::llm::{create_provider, LlmProvider, ProviderHealth};
 use narratide_core::memory::budget::TokenEstimator;
+use narratide_core::pipeline::auto::{run_full_auto_pipeline, FullAutoConfig, FullAutoResult};
 use narratide_core::pipeline::drafting::{draft_all_remaining, draft_chapter};
-use narratide_core::pipeline::overlap::{audit_project_overlaps, OverlapAuditOptions};
+use narratide_core::pipeline::overlap::{audit_project_overlaps_cancellable, OverlapAuditOptions};
 use narratide_core::pipeline::proofread::{
-    proofread_all_chapters, proofread_chapter, ProofreadConfig,
+    proofread_all_chapters_cancellable, proofread_chapter_cancellable, ProofreadConfig,
 };
 use narratide_core::pipeline::synopsis::{
-    create_project_workspace, generate_synopsis, sync_synopsis_from_file,
+    create_project_workspace, generate_synopsis, resolve_project_identity, save_synopsis_direct,
 };
-use narratide_core::pipeline::treatment::{generate_treatments, import_treatment_yaml};
+use narratide_core::pipeline::treatment::{generate_treatments_cancellable, import_treatment_yaml};
 use narratide_core::pipeline::PipelineContext;
 use narratide_core::prompt::PromptEngine;
 use narratide_core::storage::ProjectStorage;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use crate::state::AppState;
 
@@ -69,6 +71,16 @@ pub struct CreateProjectInput {
     pub base_url: String,
     pub model: String,
     pub context_limit: u32,
+}
+
+/// Payload returned after Stage 1 project creation (with resolved/auto-generated identity).
+#[derive(Debug, Clone, Serialize)]
+pub struct CreatedProjectDto {
+    pub project_dir: String,
+    pub slug: String,
+    pub title: String,
+    pub auto_generated_title: bool,
+    pub auto_generated_slug: bool,
 }
 
 /// Complete project snapshot used to populate all desktop views.
@@ -141,8 +153,45 @@ pub async fn list_workspace_projects(
 }
 
 #[tauri::command]
-pub async fn create_project(input: CreateProjectInput) -> Result<String, String> {
-    create_project_inner(input).await.map_err(|e| e.to_string())
+pub async fn create_project(
+    state: tauri::State<'_, AppState>,
+    input: CreateProjectInput,
+    api_key: Option<String>,
+) -> Result<CreatedProjectDto, String> {
+    let needs_identity = input.title.trim().is_empty() || input.slug.trim().is_empty();
+    if needs_identity {
+        let (_guard, cancel) = state.begin_operation()?;
+        state.events.emit(PipelineEvent::StageStarted {
+            project_id: 0,
+            stage: "identity".to_string(),
+            message: "주제·구상 프롬프트로 소설 제목과 프로젝트 슬러그를 자동 생성하는 중..."
+                .to_string(),
+        });
+        let provider =
+            create_provider(input.provider, &input.base_url, api_key).map_err(|e| e.to_string())?;
+        let res = create_project_with_provider(input, Some(provider.as_ref()), cancel).await;
+        match res {
+            Ok(dto) => {
+                state.events.emit(PipelineEvent::StageCompleted {
+                    project_id: 0,
+                    stage: "identity".to_string(),
+                });
+                Ok(dto)
+            }
+            Err(err) => {
+                state.events.emit(PipelineEvent::Error {
+                    stage: "identity".to_string(),
+                    recoverable: true,
+                    message: err.to_string(),
+                });
+                Err(err.to_string())
+            }
+        }
+    } else {
+        create_project_with_provider(input, None, CancellationToken::new())
+            .await
+            .map_err(|e| e.to_string())
+    }
 }
 
 #[tauri::command]
@@ -178,28 +227,11 @@ pub async fn run_synopsis(
 
 #[tauri::command]
 pub async fn save_and_sync_synopsis(
-    state: tauri::State<'_, AppState>,
     project_dir: String,
     synopsis_text: String,
-    api_key: Option<String>,
+    _api_key: Option<String>,
 ) -> Result<bool, String> {
-    let (_guard, _cancel) = state.begin_operation()?;
-    let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
-        .await
-        .map_err(|e| e.to_string())?;
-    let syn_path = storage.root_dir().join("01_synopsis/synopsis.txt");
-    ProjectStorage::atomic_write_text(&syn_path, &synopsis_text).map_err(|e| e.to_string())?;
-
-    let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)
-        .map_err(|e| e.to_string())?;
-    let ctx = PipelineContext {
-        db: &db,
-        storage: &storage,
-        provider: provider.as_ref(),
-        prompts: &prompts,
-        events: &state.events,
-    };
-    sync_synopsis_from_file(&ctx, project.id)
+    save_synopsis_inner(Path::new(&project_dir), &synopsis_text)
         .await
         .map_err(|e| e.to_string())
 }
@@ -210,7 +242,7 @@ pub async fn run_treatments(
     project_dir: String,
     api_key: Option<String>,
 ) -> Result<Vec<Chapter>, String> {
-    let (_guard, _cancel) = state.begin_operation()?;
+    let (_guard, cancel) = state.begin_operation()?;
     let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
         .await
         .map_err(|e| e.to_string())?;
@@ -223,7 +255,7 @@ pub async fn run_treatments(
         prompts: &prompts,
         events: &state.events,
     };
-    generate_treatments(&ctx, project.id)
+    generate_treatments_cancellable(&ctx, project.id, cancel)
         .await
         .map_err(|e| e.to_string())
 }
@@ -284,6 +316,30 @@ pub async fn run_draft(
 }
 
 #[tauri::command]
+pub async fn run_full_auto(
+    state: tauri::State<'_, AppState>,
+    project_dir: String,
+    api_key: Option<String>,
+) -> Result<FullAutoResult, String> {
+    let (_guard, cancel) = state.begin_operation()?;
+    let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
+        .await
+        .map_err(|e| e.to_string())?;
+    let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)
+        .map_err(|e| e.to_string())?;
+    let ctx = PipelineContext {
+        db: &db,
+        storage: &storage,
+        provider: provider.as_ref(),
+        prompts: &prompts,
+        events: &state.events,
+    };
+    run_full_auto_pipeline(&ctx, project.id, &FullAutoConfig::default(), cancel)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn cancel_active_task(state: tauri::State<'_, AppState>) -> bool {
     state.cancel_active()
 }
@@ -297,7 +353,7 @@ pub async fn run_overlap_audit(
     use_llm: bool,
     api_key: Option<String>,
 ) -> Result<OverlapAuditDto, String> {
-    let (_guard, _cancel) = state.begin_operation()?;
+    let (_guard, cancel) = state.begin_operation()?;
     let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
         .await
         .map_err(|e| e.to_string())?;
@@ -319,7 +375,7 @@ pub async fn run_overlap_audit(
         ..Default::default()
     };
 
-    let summary = audit_project_overlaps(&ctx, project.id, &opts)
+    let summary = audit_project_overlaps_cancellable(&ctx, project.id, &opts, cancel)
         .await
         .map_err(|e| e.to_string())?;
     let report_text = fs::read_to_string(&summary.report_path).unwrap_or_default();
@@ -342,7 +398,7 @@ pub async fn run_proofread(
     min_retention: f64,
     api_key: Option<String>,
 ) -> Result<usize, String> {
-    let (_guard, _cancel) = state.begin_operation()?;
+    let (_guard, cancel) = state.begin_operation()?;
     let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
         .await
         .map_err(|e| e.to_string())?;
@@ -361,12 +417,12 @@ pub async fn run_proofread(
     };
 
     if let Some(ch) = chapter_number {
-        proofread_chapter(&ctx, project.id, ch, &cfg)
+        proofread_chapter_cancellable(&ctx, project.id, ch, &cfg, cancel)
             .await
             .map_err(|e| e.to_string())?;
         Ok(1)
     } else {
-        let list = proofread_all_chapters(&ctx, project.id, &cfg)
+        let list = proofread_all_chapters_cancellable(&ctx, project.id, &cfg, cancel)
             .await
             .map_err(|e| e.to_string())?;
         Ok(list.len())
@@ -445,15 +501,44 @@ pub(crate) async fn list_workspace_projects_inner(
     Ok(items)
 }
 
-pub(crate) async fn create_project_inner(input: CreateProjectInput) -> anyhow::Result<String> {
+#[cfg(test)]
+pub(crate) async fn create_project_inner(
+    input: CreateProjectInput,
+) -> anyhow::Result<CreatedProjectDto> {
+    create_project_with_provider(input, None, CancellationToken::new()).await
+}
+
+pub(crate) async fn create_project_with_provider(
+    input: CreateProjectInput,
+    provider: Option<&dyn LlmProvider>,
+    cancel: CancellationToken,
+) -> anyhow::Result<CreatedProjectDto> {
+    let auto_generated_title = input.title.trim().is_empty();
+    let auto_generated_slug = input.slug.trim().is_empty();
+    let workspace_path = Path::new(&input.workspace_dir);
+    let prompts = PromptEngine::new();
+
+    let identity = resolve_project_identity(
+        provider,
+        &prompts,
+        workspace_path,
+        &input.model,
+        input.context_limit,
+        &input.topic_prompt,
+        Some(&input.title),
+        Some(&input.slug),
+        cancel,
+    )
+    .await?;
+
     let model_profile = match input.profile.as_str() {
         "small" => ModelProfile::small(),
         "large" => ModelProfile::large(),
         _ => ModelProfile::medium_gemma4_31b(),
     };
     let config = ProjectConfig {
-        slug: input.slug.clone(),
-        title: input.title,
+        slug: identity.slug.clone(),
+        title: identity.title.clone(),
         target_chapters: input.target_chapters,
         chapter_min_chars: input.chapter_min_chars,
         chapter_max_chars: input.chapter_max_chars,
@@ -463,7 +548,7 @@ pub(crate) async fn create_project_inner(input: CreateProjectInput) -> anyhow::R
         context_limit: input.context_limit,
         model_profile,
     };
-    let project_dir = PathBuf::from(&input.workspace_dir).join(&input.slug);
+    let project_dir = workspace_path.join(&identity.slug);
     let storage = ProjectStorage::new(&project_dir);
     let db = Database::connect(&storage.db_path()).await?;
     create_project_workspace(
@@ -474,7 +559,23 @@ pub(crate) async fn create_project_inner(input: CreateProjectInput) -> anyhow::R
         &input.system_prompt,
     )
     .await?;
-    Ok(project_dir.display().to_string())
+
+    Ok(CreatedProjectDto {
+        project_dir: project_dir.display().to_string(),
+        slug: identity.slug,
+        title: identity.title,
+        auto_generated_title,
+        auto_generated_slug,
+    })
+}
+
+pub(crate) async fn save_synopsis_inner(
+    project_dir: &Path,
+    synopsis_text: &str,
+) -> anyhow::Result<bool> {
+    let (db, storage, project, _) = load_project_bundle(project_dir).await?;
+    save_synopsis_direct(&db, &storage, project.id, synopsis_text).await?;
+    Ok(true)
 }
 
 pub(crate) async fn get_project_snapshot_inner(
@@ -625,6 +726,8 @@ fn _unused_bus_check(_bus: &EventBus) {}
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use narratide_core::db::models::{ChapterStatus, NewChapter, NewRevisionPatch, PatchCategory};
     use tempfile::tempdir;
@@ -632,7 +735,7 @@ mod tests {
     #[tokio::test]
     async fn desktop_backend_creates_lists_snapshots_and_overrides_patch() {
         let ws = tempdir().unwrap();
-        let proj_dir_str = create_project_inner(CreateProjectInput {
+        let created = create_project_inner(CreateProjectInput {
             workspace_dir: ws.path().display().to_string(),
             slug: "desk-test".to_string(),
             title: "데스크톱 테스트".to_string(),
@@ -649,10 +752,39 @@ mod tests {
         })
         .await
         .unwrap();
+        let proj_dir_str = created.project_dir;
+
+        // Also verify auto title/slug fallback and instant direct synopsis saving.
+        let auto_created = create_project_inner(CreateProjectInput {
+            workspace_dir: ws.path().display().to_string(),
+            slug: "".to_string(),
+            title: "".to_string(),
+            topic_prompt: "만년설이 내리는 북부 관문에서 사라진 수비대를 찾는 이야기".to_string(),
+            system_prompt: "시스템 프롬프트".to_string(),
+            target_chapters: 5,
+            chapter_min_chars: 2500,
+            chapter_max_chars: 5500,
+            profile: "medium".to_string(),
+            provider: LlmProviderKind::OpenAiCompat,
+            base_url: "http://127.0.0.1:1234/v1".to_string(),
+            model: "gemma-4-31b".to_string(),
+            context_limit: 24_576,
+        })
+        .await
+        .unwrap();
+        assert!(auto_created.auto_generated_title);
+        assert!(auto_created.auto_generated_slug);
+        assert!(auto_created.slug.starts_with("novel-"));
+        assert!(save_synopsis_inner(
+            Path::new(&auto_created.project_dir),
+            "1. 배경 설정: 설원.\n2. 인물 설정: 이안, 세라."
+        )
+        .await
+        .unwrap());
 
         let listed = list_workspace_projects_inner(ws.path()).await.unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].slug, "desk-test");
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|p| p.slug == "desk-test"));
 
         let proj_path = PathBuf::from(&proj_dir_str);
         let (db, storage, project, _) = load_project_bundle(&proj_path).await.unwrap();

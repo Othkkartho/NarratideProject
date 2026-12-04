@@ -6,7 +6,11 @@ const state = {
   currentProjectDir: "",
   snapshot: null,
   running: false,
+  fullAutoActive: false,
+  pendingCreateInput: null,
 };
+
+const AUTO_STEPS = ["identity", "synopsis", "treatment", "drafting", "review", "export"];
 
 const $ = (id) => document.getElementById(id);
 
@@ -24,6 +28,16 @@ function setRunning(flag, label = "대기 중") {
   badge.textContent = flag ? label : "대기 중";
   badge.className = `task-badge ${flag ? "running" : "idle"}`;
   $("btn-cancel-task").disabled = !flag;
+
+  document.querySelectorAll("[data-action-btn]").forEach((btn) => {
+    if (btn.id === "btn-resume-full-auto") {
+      btn.disabled = flag || !state.currentProjectDir;
+    } else {
+      btn.disabled = flag;
+    }
+  });
+  $("synopsis-editor").readOnly = flag;
+  $("btn-close-auto-panel").disabled = flag;
 }
 
 function switchTab(tabName) {
@@ -37,6 +51,66 @@ function switchTab(tabName) {
 
 document.querySelectorAll(".nav-btn").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+});
+
+function updateSynopsisCharCount() {
+  const len = $("synopsis-editor").value.length;
+  $("synopsis-char-count").textContent = `${len.toLocaleString()}자`;
+}
+
+$("synopsis-editor").addEventListener("input", updateSynopsisCharCount);
+
+function resetAutoPanel(headlineText = "작업을 준비 중입니다...") {
+  $("full-auto-panel").classList.remove("hidden");
+  $("full-auto-status").textContent = "진행 중";
+  $("full-auto-status").className = "pill pill-ok";
+  $("full-auto-headline").textContent = headlineText;
+  $("full-auto-stream-preview").textContent = "";
+  $("full-auto-stream-preview").classList.add("hidden");
+  $("full-auto-log").textContent = "";
+  document.querySelectorAll("#full-auto-stepper .step-chip").forEach((el) => {
+    el.className = "step-chip pending";
+  });
+}
+
+function mapStageToAutoStep(stage) {
+  if (!stage) return null;
+  if (stage === "identity") return "identity";
+  if (stage === "synopsis") return "synopsis";
+  if (stage === "treatment") return "treatment";
+  if (stage.startsWith("draft")) return "drafting";
+  if (stage === "overlap_audit" || stage.startsWith("proofread")) return "review";
+  if (stage === "export") return "export";
+  return null;
+}
+
+function setAutoStepState(stepKey, status) {
+  if (!stepKey) return;
+  const targetIdx = AUTO_STEPS.indexOf(stepKey);
+  document.querySelectorAll("#full-auto-stepper .step-chip").forEach((el) => {
+    const key = el.dataset.step;
+    const idx = AUTO_STEPS.indexOf(key);
+    if (key === stepKey) {
+      el.className = `step-chip ${status}`;
+    } else if (status === "active" && idx >= 0 && idx < targetIdx) {
+      if (el.classList.contains("pending") || el.classList.contains("active")) {
+        el.className = "step-chip done";
+      }
+    }
+  });
+}
+
+function appendAutoLog(line) {
+  const box = $("full-auto-log");
+  const stamp = new Date().toLocaleTimeString("ko-KR", { hour12: false });
+  box.textContent += `[${stamp}] ${line}\n`;
+  box.scrollTop = box.scrollHeight;
+}
+
+$("btn-close-auto-panel").addEventListener("click", () => {
+  if (!state.running) {
+    $("full-auto-panel").classList.add("hidden");
+  }
 });
 
 async function refreshProjects() {
@@ -80,6 +154,9 @@ async function loadSnapshot(projectDir) {
     state.currentProjectDir = projectDir;
     state.snapshot = snap;
     $("project-select").value = projectDir;
+    if (!state.running) {
+      $("btn-resume-full-auto").disabled = false;
+    }
     renderSnapshot(snap);
   } catch (err) {
     showToast(`프로젝트 로드 실패: ${err}`, true);
@@ -92,36 +169,17 @@ function renderSnapshot(snap) {
   $("header-project-meta").textContent =
     `단계: ${p.current_stage} | 목표 ${p.target_chapters}편 (${p.chapter_min_chars}~${p.chapter_max_chars}자) | 모델: ${p.llm_model} (ctx ${p.context_limit}, ko_ratio ${p.ko_tokens_per_char.toFixed(2)})`;
 
+  const draftedCount = snap.chapters.filter((c) => c.draft_char_count > 0).length;
+  const revisedCount = snap.chapters.filter((c) => c.revised_char_count > 0).length;
   $("project-overview-box").innerHTML = `
     <div class="item-card">
-      <div><strong>장르:</strong> ${escapeHtml(p.genre || "-")} | <strong>시점:</strong> ${escapeHtml(p.pov || "-")}</div>
-      <div><strong>등록 회차:</strong> ${snap.chapters.length}편 | <strong>인물:</strong> ${snap.characters.length}명 | <strong>복선:</strong> ${snap.plot_threads.length}건</div>
+      <div><strong>현재 단계:</strong> ${escapeHtml(p.current_stage)} | <strong>장르:</strong> ${escapeHtml(p.genre || "-")} | <strong>시점:</strong> ${escapeHtml(p.pov || "-")}</div>
+      <div><strong>트리트먼트:</strong> ${snap.chapters.length}/${p.target_chapters}편 | <strong>초안:</strong> ${draftedCount}편 | <strong>퇴고:</strong> ${revisedCount}편</div>
     </div>`;
 
-  // Synopsis tab
+  // Synopsis tab (single editor, no duplicate Story Bible card)
   $("synopsis-editor").value = snap.synopsis_file_text || p.synopsis_text || "";
-  $("story-bible-meta").innerHTML = `
-    <div class="item-card"><strong>문체:</strong> ${escapeHtml(p.style_guide || "-")}<br/><strong>세계관:</strong> ${escapeHtml(p.worldbuilding || "-")}</div>`;
-
-  const charBox = $("characters-list");
-  charBox.innerHTML = snap.characters.length
-    ? snap.characters
-        .map(
-          (c) =>
-            `<div class="item-card"><strong>${escapeHtml(c.name)}</strong> (${escapeHtml(c.role)})<br/><span class="muted">${escapeHtml(c.static_profile)}</span><br/><code>${escapeHtml(c.dynamic_state_json)}</code></div>`
-        )
-        .join("")
-    : '<div class="muted">추출된 인물이 없습니다.</div>';
-
-  const threadBox = $("plot-threads-list");
-  threadBox.innerHTML = snap.plot_threads.length
-    ? snap.plot_threads
-        .map(
-          (t) =>
-            `<div class="item-card"><strong>[${escapeHtml(t.status)}] ${escapeHtml(t.title)}</strong><br/><span class="muted">${escapeHtml(t.description)}</span></div>`
-        )
-        .join("")
-    : '<div class="muted">추출된 복선이 없습니다.</div>';
+  updateSynopsisCharCount();
 
   // Treatments & Chapter dropdowns
   const trtBox = $("treatments-list");
@@ -245,6 +303,110 @@ async function runDoctor(provider, baseUrl) {
   }
 }
 
+function collectCreateInput() {
+  return {
+    workspace_dir: $("workspace-dir-input").value.trim() || "./projects",
+    slug: $("init-slug").value.trim(),
+    title: $("init-title").value.trim(),
+    topic_prompt: $("init-topic").value,
+    system_prompt: $("init-system").value,
+    target_chapters: Number($("init-chapters").value),
+    chapter_min_chars: Number($("init-min-chars").value),
+    chapter_max_chars: Number($("init-max-chars").value),
+    profile: $("init-profile").value,
+    provider: $("init-provider").value,
+    base_url: $("init-base-url").value.trim(),
+    model: $("init-model").value.trim(),
+    context_limit: Number($("init-ctx-limit").value),
+  };
+}
+
+function closeCreationModal() {
+  $("creation-mode-modal").classList.add("hidden");
+  state.pendingCreateInput = null;
+}
+
+async function executeProjectCreation(fullAuto) {
+  const input = state.pendingCreateInput;
+  if (!input) return;
+  closeCreationModal();
+
+  if (fullAuto) {
+    state.fullAutoActive = true;
+    resetAutoPanel("1단계: 프로젝트 초기화 및 제목·슬러그 확인 중...");
+    setAutoStepState("identity", "active");
+    appendAutoLog("Full-Auto 모드로 프로젝트 생성 시작");
+    setRunning(true, "Full-Auto (1→6단계)");
+  } else {
+    setRunning(true, "프로젝트 초기화 중");
+  }
+
+  try {
+    const created = await invoke("create_project", { input, apiKey: null });
+    if (created.auto_generated_title || created.auto_generated_slug) {
+      $("init-title").value = created.title;
+      $("init-slug").value = created.slug;
+    }
+    showToast(`프로젝트 생성 완료: ${created.title} (${created.slug})`);
+    await refreshProjects();
+    await loadSnapshot(created.project_dir);
+
+    if (!fullAuto) {
+      switchTab("synopsis");
+      return;
+    }
+
+    setAutoStepState("identity", "done");
+    appendAutoLog(`프로젝트 생성 완료: ${created.title} (${created.slug})`);
+    await executeFullAuto(created.project_dir);
+  } catch (err) {
+    if (fullAuto) {
+      setAutoStepState("identity", "error");
+      $("full-auto-status").textContent = "오류/중단";
+      $("full-auto-status").className = "pill pill-err";
+      appendAutoLog(`실패: ${err}`);
+    }
+    showToast(`프로젝트 생성 실패: ${err}`, true);
+  } finally {
+    state.fullAutoActive = false;
+    setRunning(false);
+  }
+}
+
+async function executeFullAuto(projectDir) {
+  $("synopsis-editor").value = "";
+  $("draft-stream-view").textContent = "";
+  $("thinking-log-view").textContent = "";
+  $("beat-status-list").innerHTML = "";
+  $("full-auto-headline").textContent = "2~6단계 자동 파이프라인 실행 중...";
+
+  try {
+    const res = await invoke("run_full_auto", {
+      projectDir,
+      apiKey: null,
+    });
+    setAutoStepState("export", "done");
+    $("full-auto-status").textContent = "완료";
+    $("full-auto-status").className = "pill pill-ok";
+    $("full-auto-headline").textContent =
+      `Full-Auto 완결: ${res.title} (${res.chapters_drafted}편 신규 집필, 퇴고 ${res.chapters_proofread}편, 내보내기 ${res.exported_paths.length}개)`;
+    appendAutoLog(`전체 완결! 내보내기: ${res.exported_paths.join(", ")}`);
+    if (res.exported_paths.length) {
+      $("export-result-view").textContent = `내보내기 완료:\n${res.exported_paths.join("\n")}`;
+    }
+    showToast(`Full-Auto 완료: ${res.title}`);
+    await loadSnapshot(projectDir);
+    await refreshProjects();
+  } catch (err) {
+    $("full-auto-status").textContent = "중단/오류";
+    $("full-auto-status").className = "pill pill-err";
+    $("full-auto-headline").textContent = `실행 중단: ${err}`;
+    appendAutoLog(`중단/오류: ${err}`);
+    showToast(`Full-Auto 중단/오류: ${err}`, true);
+    await loadSnapshot(projectDir);
+  }
+}
+
 $("btn-refresh-projects").addEventListener("click", refreshProjects);
 $("project-select").addEventListener("change", (e) => loadSnapshot(e.target.value));
 $("draft-chapter-select").addEventListener("change", refreshChapterDraftAndDiffViews);
@@ -260,42 +422,46 @@ $("btn-probe-models").addEventListener("click", () => {
   runDoctor($("init-provider").value, $("init-base-url").value);
 });
 
-$("create-project-form").addEventListener("submit", async (e) => {
+$("create-project-form").addEventListener("submit", (e) => {
   e.preventDefault();
+  if (state.running) return;
+  const input = collectCreateInput();
+  state.pendingCreateInput = input;
+
+  const titleLabel = input.title ? input.title : "(주제 프롬프트로 자동 생성 예정)";
+  const slugLabel = input.slug ? input.slug : "(자동 생성 예정)";
+  $("modal-creation-summary").textContent =
+    `제목: ${titleLabel} | 슬러그: ${slugLabel} | ${input.target_chapters}편 (${input.chapter_min_chars}~${input.chapter_max_chars}자)`;
+  $("creation-mode-modal").classList.remove("hidden");
+});
+
+$("btn-mode-cancel").addEventListener("click", closeCreationModal);
+$("btn-mode-manual").addEventListener("click", () => executeProjectCreation(false));
+$("btn-mode-full-auto").addEventListener("click", () => executeProjectCreation(true));
+
+$("btn-resume-full-auto").addEventListener("click", async () => {
+  if (!state.currentProjectDir) return showToast("먼저 프로젝트를 선택하세요.", true);
+  state.fullAutoActive = true;
+  resetAutoPanel("Full-Auto 재개 중...");
+  setAutoStepState("identity", "done");
+  appendAutoLog(`기존 프로젝트 Full-Auto 실행/재개: ${state.currentProjectDir}`);
+  setRunning(true, "Full-Auto (재개)");
   try {
-    const projectDir = await invoke("create_project", {
-      input: {
-        workspace_dir: $("workspace-dir-input").value.trim() || "./projects",
-        slug: $("init-slug").value.trim(),
-        title: $("init-title").value.trim(),
-        topic_prompt: $("init-topic").value,
-        system_prompt: $("init-system").value,
-        target_chapters: Number($("init-chapters").value),
-        chapter_min_chars: Number($("init-min-chars").value),
-        chapter_max_chars: Number($("init-max-chars").value),
-        profile: $("init-profile").value,
-        provider: $("init-provider").value,
-        base_url: $("init-base-url").value.trim(),
-        model: $("init-model").value.trim(),
-        context_limit: Number($("init-ctx-limit").value),
-      },
-    });
-    showToast(`프로젝트 생성 완료: ${projectDir}`);
-    await refreshProjects();
-    await loadSnapshot(projectDir);
-    switchTab("synopsis");
-  } catch (err) {
-    showToast(`프로젝트 생성 실패: ${err}`, true);
+    await executeFullAuto(state.currentProjectDir);
+  } finally {
+    state.fullAutoActive = false;
+    setRunning(false);
   }
 });
 
 $("btn-run-synopsis").addEventListener("click", async () => {
   if (!state.currentProjectDir) return showToast("먼저 프로젝트를 선택하세요.", true);
   $("synopsis-editor").value = "";
+  updateSynopsisCharCount();
   setRunning(true, "시놉시스 생성 중");
   try {
     await invoke("run_synopsis", { projectDir: state.currentProjectDir, apiKey: null });
-    showToast("시놉시스 생성 및 스토리 바이블 추출 완료");
+    showToast("시놉시스 생성 완료");
     await loadSnapshot(state.currentProjectDir);
   } catch (err) {
     showToast(`시놉시스 오류: ${err}`, true);
@@ -306,19 +472,16 @@ $("btn-run-synopsis").addEventListener("click", async () => {
 
 $("btn-save-sync-synopsis").addEventListener("click", async () => {
   if (!state.currentProjectDir) return showToast("먼저 프로젝트를 선택하세요.", true);
-  setRunning(true, "시놉시스 동기화 중");
   try {
     await invoke("save_and_sync_synopsis", {
       projectDir: state.currentProjectDir,
       synopsisText: $("synopsis-editor").value,
       apiKey: null,
     });
-    showToast("시놉시스 저장 및 DB 재동기화 완료");
+    showToast("시놉시스 저장 완료");
     await loadSnapshot(state.currentProjectDir);
   } catch (err) {
-    showToast(`동기화 실패: ${err}`, true);
-  } finally {
-    setRunning(false);
+    showToast(`저장 실패: ${err}`, true);
   }
 });
 
@@ -460,25 +623,79 @@ $("btn-run-export").addEventListener("click", async () => {
 listen("pipeline-event", (event) => {
   const ev = event.payload;
   if (!ev || !ev.type) return;
+
   if (ev.type === "stream_token") {
     if (ev.is_reasoning) {
       $("thinking-log-view").textContent += ev.delta;
     } else if (ev.chapter_number == null) {
       $("synopsis-editor").value += ev.delta;
+      updateSynopsisCharCount();
     } else {
       const box = $("draft-stream-view");
       box.textContent += ev.delta;
       box.scrollTop = box.scrollHeight;
+    }
+
+    if (state.fullAutoActive && !ev.is_reasoning) {
+      const prev = $("full-auto-stream-preview");
+      prev.classList.remove("hidden");
+      const next = prev.textContent + ev.delta;
+      prev.textContent = next.length > 260 ? next.slice(-260) : next;
+      prev.scrollTop = prev.scrollHeight;
+    }
+  } else if (ev.type === "stage_started") {
+    if (state.fullAutoActive) {
+      $("full-auto-headline").textContent = ev.message;
+      appendAutoLog(ev.message);
+      const step = mapStageToAutoStep(ev.stage);
+      if (step) setAutoStepState(step, "active");
+    }
+  } else if (ev.type === "stage_completed") {
+    if (state.fullAutoActive) {
+      appendAutoLog(`단계 완료: ${ev.stage}`);
+      const step = mapStageToAutoStep(ev.stage);
+      if (step && (ev.stage === "synopsis" || ev.stage === "treatment" || ev.stage === "export")) {
+        setAutoStepState(step, "done");
+      }
+      if (
+        state.currentProjectDir &&
+        (ev.stage === "synopsis" || ev.stage === "treatment" || ev.stage === "export")
+      ) {
+        loadSnapshot(state.currentProjectDir);
+      }
     }
   } else if (ev.type === "beat_completed") {
     const row = document.createElement("div");
     row.className = "item-card";
     row.textContent = `${ev.chapter_number}편 비트 ${ev.beat_order} 완료 (${ev.char_count}/${ev.target_chars}자)`;
     $("beat-status-list").appendChild(row);
+    if (state.fullAutoActive) {
+      appendAutoLog(`${ev.chapter_number}편 비트 ${ev.beat_order} 완료 (${ev.char_count}/${ev.target_chars}자)`);
+    }
+  } else if (ev.type === "chapter_merged") {
+    if (state.fullAutoActive) {
+      appendAutoLog(`${ev.chapter_number}편 초안 병합 완료 (${ev.total_chars}자)`);
+      if (state.currentProjectDir) loadSnapshot(state.currentProjectDir);
+    }
+  } else if (ev.type === "overlap_audit_result") {
+    if (state.fullAutoActive) {
+      appendAutoLog(`중복 감사 (${ev.check_mode} ${ev.chapter_range}편): 발견 ${ev.findings_count}건`);
+    }
+  } else if (ev.type === "proofread_patch_evaluated") {
+    if (state.fullAutoActive) {
+      appendAutoLog(`${ev.chapter_number}편 퇴고 완료 (적용 ${ev.applied_count}건, 보존율 ${ev.retention_ratio.toFixed(2)})`);
+    }
   } else if (ev.type === "repetition_warning") {
     showToast(`반복 감지 (${ev.chapter_number}편-${ev.beat_order}): 재시도 ${ev.retry_attempt}회`, true);
+    if (state.fullAutoActive) {
+      appendAutoLog(`반복 감지 (${ev.chapter_number}편-${ev.beat_order}): ${ev.reason}`);
+    }
   } else if (ev.type === "continuation_triggered") {
     showToast(`자동 이어쓰기 (${ev.chapter_number}편-${ev.beat_order}): ${ev.reason}`);
+  } else if (ev.type === "error") {
+    if (state.fullAutoActive) {
+      appendAutoLog(`오류 [${ev.stage}]: ${ev.message}`);
+    }
   }
 });
 

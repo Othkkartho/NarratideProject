@@ -375,3 +375,143 @@ button:disabled {
 .checkbox-inline input {
   width: auto;
 }
+
+.full-auto-panel {
+  margin: 12px 20px 0;
+  padding: 12px 16px;
+  background: var(--panel);
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.full-auto-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.stepper {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 6px;
+}
+
+.step-chip {
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  text-align: center;
+  border: 1px solid var(--border);
+  background: #0f141e;
+  color: var(--muted);
+}
+
+.step-chip.active {
+  border-color: var(--warn);
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.step-chip.done {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.step-chip.error {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.auto-preview {
+  background: #0f141e;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  max-height: 76px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+}
+
+.auto-log {
+  background: #0b0e16;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--muted);
+  max-height: 110px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(6, 9, 15, 0.78);
+  display: grid;
+  place-items: center;
+  z-index: 1000;
+  padding: 20px;
+}
+
+.modal-card {
+  width: min(560px, 100%);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.modal-card h3 {
+  margin: 0;
+}
+
+.mode-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mode-choice {
+  text-align: left;
+  background: var(--panel-alt);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-weight: 400;
+}
+
+.mode-choice strong {
+  font-size: 14px;
+}
+
+.mode-choice span {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.mode-choice:hover {
+  border-color: var(--accent);
+}
+
+.mode-choice-primary {
+  border-color: var(--accent);
+  background: rgba(59, 130, 246, 0.14);
+}
+
+.modal-footer {
+  display: flex;
+  justify-content: flex-end;
+}
