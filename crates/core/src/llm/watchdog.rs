@@ -41,14 +41,18 @@ pub enum WatchdogVerdict {
     },
 }
 
-/// Monitors accumulated Korean prose chunks for sentence or N-gram loops.
+/// Monitors accumulated Korean prose chunks for sentence, line, whitespace, or N-gram loops.
 #[derive(Debug)]
 pub struct RepetitionWatchdog {
     config: WatchdogConfig,
     buffer: String,
     scan_cursor: usize,
+    line_scan_cursor: usize,
     sentence_counts: HashMap<String, usize>,
     last_sentence_norm: Option<String>,
+    last_line_norm: Option<String>,
+    consecutive_line_repeats: usize,
+    line_repeat_rollback_bytes: Option<usize>,
     clean_prefix_bytes: Option<usize>,
 }
 
@@ -59,13 +63,17 @@ impl RepetitionWatchdog {
             config,
             buffer: String::new(),
             scan_cursor: 0,
+            line_scan_cursor: 0,
             sentence_counts: HashMap::new(),
             last_sentence_norm: None,
+            last_line_norm: None,
+            consecutive_line_repeats: 0,
+            line_repeat_rollback_bytes: None,
             clean_prefix_bytes: None,
         }
     }
 
-    /// Appends a prose delta and checks for sentence or sliding N-gram repetition.
+    /// Appends a prose delta and checks for sentence, line, whitespace, short-period, or N-gram repetition.
     pub fn push(&mut self, delta: &str) -> WatchdogVerdict {
         if self.clean_prefix_bytes.is_some() {
             return WatchdogVerdict::RepetitionDetected {
@@ -79,7 +87,16 @@ impl RepetitionWatchdog {
 
         self.buffer.push_str(delta);
 
+        if let Some(verdict) = self.check_excessive_whitespace() {
+            return verdict;
+        }
+        if let Some(verdict) = self.check_consecutive_lines() {
+            return verdict;
+        }
         if let Some(verdict) = self.check_completed_sentences() {
+            return verdict;
+        }
+        if let Some(verdict) = self.check_short_period_tail_loop() {
             return verdict;
         }
         if let Some(verdict) = self.check_ngram_window() {
@@ -102,6 +119,111 @@ impl RepetitionWatchdog {
             }
             _ => &self.buffer,
         }
+    }
+
+    fn check_excessive_whitespace(&mut self) -> Option<WatchdogVerdict> {
+        let mut ws_chars = 0_usize;
+        let mut newline_count = 0_usize;
+
+        for (idx, ch) in self.buffer.char_indices().rev() {
+            if !ch.is_whitespace() {
+                break;
+            }
+            ws_chars += 1;
+            if ch == '\n' {
+                newline_count += 1;
+            }
+            if newline_count >= 10 || ws_chars >= 40 {
+                let rollback = self.rollback_boundary_before(idx);
+                self.clean_prefix_bytes = Some(rollback);
+                return Some(WatchdogVerdict::RepetitionDetected {
+                    reason: format!(
+                        "excessive trailing whitespace/newlines ({ws_chars} whitespace, {newline_count} newlines)"
+                    ),
+                    clean_prefix_bytes: rollback,
+                });
+            }
+        }
+        None
+    }
+
+    fn check_consecutive_lines(&mut self) -> Option<WatchdogVerdict> {
+        while let Some(rel_nl) = self.buffer[self.line_scan_cursor..].find('\n') {
+            let line_start = self.line_scan_cursor;
+            let line_end = line_start + rel_nl;
+            let next_cursor = line_end + 1;
+            let trimmed = self.buffer[line_start..line_end].trim();
+            self.line_scan_cursor = next_cursor;
+
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let norm = normalize_sentence(trimmed);
+            if norm.chars().count() < 4 {
+                self.last_line_norm = None;
+                self.consecutive_line_repeats = 0;
+                self.line_repeat_rollback_bytes = None;
+                continue;
+            }
+
+            if self.last_line_norm.as_deref() == Some(norm.as_str()) {
+                self.consecutive_line_repeats += 1;
+                if self.consecutive_line_repeats >= 3 {
+                    let rollback = self.line_repeat_rollback_bytes.unwrap_or(line_start);
+                    self.clean_prefix_bytes = Some(rollback);
+                    return Some(WatchdogVerdict::RepetitionDetected {
+                        reason: format!(
+                            "consecutive identical line repeated {} times: '{norm}'",
+                            self.consecutive_line_repeats
+                        ),
+                        clean_prefix_bytes: rollback,
+                    });
+                }
+            } else {
+                self.last_line_norm = Some(norm);
+                self.consecutive_line_repeats = 1;
+                self.line_repeat_rollback_bytes = Some(next_cursor);
+            }
+        }
+        None
+    }
+
+    fn check_short_period_tail_loop(&mut self) -> Option<WatchdogVerdict> {
+        let start_byte = tail_char_start(&self.buffer, 240);
+        let tail_indices: Vec<(usize, char)> = self.buffer[start_byte..]
+            .char_indices()
+            .map(|(rel, ch)| (start_byte + rel, ch))
+            .collect();
+        let len = tail_indices.len();
+
+        for k in 2..=32 {
+            if len < k * 6 {
+                break;
+            }
+            let pat: Vec<char> = tail_indices[len - k..].iter().map(|(_, c)| *c).collect();
+            if pat.iter().all(|&c| c == '.' || c.is_whitespace()) {
+                continue;
+            }
+            let repeated = (1..6).all(|step| {
+                let block_start = len - (step + 1) * k;
+                let block_end = len - step * k;
+                tail_indices[block_start..block_end]
+                    .iter()
+                    .enumerate()
+                    .all(|(i, (_, c))| *c == pat[i])
+            });
+            if repeated {
+                let trigger_start = tail_indices[len - k * 6].0;
+                let rollback = self.rollback_boundary_before(trigger_start);
+                self.clean_prefix_bytes = Some(rollback);
+                return Some(WatchdogVerdict::RepetitionDetected {
+                    reason: format!("short-period {k}-char pattern repeated 6 times"),
+                    clean_prefix_bytes: rollback,
+                });
+            }
+        }
+        None
     }
 
     fn check_completed_sentences(&mut self) -> Option<WatchdogVerdict> {
@@ -330,5 +452,33 @@ mod tests {
             WatchdogVerdict::RepetitionDetected { .. }
         ));
         assert_eq!(wd.clean_text(), intro);
+    }
+
+    #[test]
+    fn detects_repeated_short_lines_excessive_newlines_and_short_period_loops() {
+        let mut wd_lines = RepetitionWatchdog::new(WatchdogConfig::default());
+        assert_eq!(wd_lines.push("* 등장인물: 이안\n"), WatchdogVerdict::Ok);
+        assert_eq!(wd_lines.push("* 등장인물: 이안\n"), WatchdogVerdict::Ok);
+        assert!(matches!(
+            wd_lines.push("* 등장인물: 이안\n"),
+            WatchdogVerdict::RepetitionDetected { .. }
+        ));
+        assert_eq!(wd_lines.clean_text(), "* 등장인물: 이안\n");
+
+        let mut wd_nl = RepetitionWatchdog::new(WatchdogConfig::default());
+        assert_eq!(wd_nl.push("첫 문장입니다."), WatchdogVerdict::Ok);
+        assert!(matches!(
+            wd_nl.push("\n\n\n\n\n\n\n\n\n\n"),
+            WatchdogVerdict::RepetitionDetected { .. }
+        ));
+        assert_eq!(wd_nl.clean_text(), "첫 문장입니다.");
+
+        let mut wd_short = RepetitionWatchdog::new(WatchdogConfig::default());
+        assert_eq!(wd_short.push("도입 문장입니다. "), WatchdogVerdict::Ok);
+        assert!(matches!(
+            wd_short.push(&"가나다 ".repeat(6)),
+            WatchdogVerdict::RepetitionDetected { .. }
+        ));
+        assert_eq!(wd_short.clean_text(), "도입 문장입니다.");
     }
 }

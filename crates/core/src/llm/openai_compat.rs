@@ -26,6 +26,8 @@ pub struct OpenAiCompatProvider {
 }
 
 const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+const POST_FINISH_DONE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_JSON_REASONING_CHARS: usize = 6_000;
 
 impl OpenAiCompatProvider {
     /// Creates a provider pointing at `base_url` (typically `http://127.0.0.1:1234/v1`).
@@ -72,17 +74,27 @@ impl OpenAiCompatProvider {
         let mut prose_acc = String::new();
         let mut cancelled = false;
         let mut aborted_runaway = false;
+        let mut saw_finish_reason = false;
+        let mut last_delta_at = Instant::now();
 
         'outer: loop {
+            let wait_timeout = if saw_finish_reason {
+                POST_FINISH_DONE_TIMEOUT
+            } else {
+                STREAM_CHUNK_IDLE_TIMEOUT
+            };
             let next_item = tokio::select! {
                 _ = cancel.cancelled() => {
                     cancelled = true;
                     break 'outer;
                 }
-                timed = tokio::time::timeout(STREAM_CHUNK_IDLE_TIMEOUT, byte_stream.next()) => {
+                timed = tokio::time::timeout(wait_timeout, byte_stream.next()) => {
                     match timed {
                         Ok(item) => item,
                         Err(_) => {
+                            if saw_finish_reason {
+                                break 'outer;
+                            }
                             return Err(CoreError::LlmStream(format!(
                                 "OpenAI SSE stream idle for {}s without receiving a chunk",
                                 STREAM_CHUNK_IDLE_TIMEOUT.as_secs()
@@ -125,17 +137,21 @@ impl OpenAiCompatProvider {
                 }
                 if let Some(u) = parsed.usage {
                     usage = Some(u.into());
+                    last_delta_at = Instant::now();
                 }
 
                 for choice in parsed.choices {
                     if let Some(reason) = choice.finish_reason {
                         if !reason.is_empty() {
                             finish_reason = reason;
+                            saw_finish_reason = true;
+                            last_delta_at = Instant::now();
                         }
                     }
                     if let Some(delta) = choice.delta {
                         if let Some(r_delta) = delta.reasoning_content {
                             if !r_delta.is_empty() {
+                                last_delta_at = Instant::now();
                                 reasoning_acc.push_str(&r_delta);
                                 if let Some(sender) = &tx {
                                     let _ = sender
@@ -144,10 +160,19 @@ impl OpenAiCompatProvider {
                                             is_reasoning: true,
                                         })
                                         .await;
+                                } else if reasoning_acc.chars().count() > MAX_JSON_REASONING_CHARS
+                                    || detect_json_runaway(&reasoning_acc).is_some()
+                                {
+                                    tracing::warn!("aborting runaway reasoning in JSON SSE stream");
+                                    aborted_runaway = true;
+                                    break 'outer;
                                 }
                             }
                         }
                         if let Some(c_delta) = delta.content {
+                            if !c_delta.is_empty() {
+                                last_delta_at = Instant::now();
+                            }
                             for sc in splitter.push(&c_delta) {
                                 if sc.is_reasoning {
                                     reasoning_acc.push_str(&sc.delta);
@@ -159,6 +184,16 @@ impl OpenAiCompatProvider {
                                         cancelled = true;
                                         break 'outer;
                                     }
+                                } else if sc.is_reasoning {
+                                    if reasoning_acc.chars().count() > MAX_JSON_REASONING_CHARS
+                                        || detect_json_runaway(&reasoning_acc).is_some()
+                                    {
+                                        tracing::warn!(
+                                            "aborting runaway inline reasoning in JSON SSE stream"
+                                        );
+                                        aborted_runaway = true;
+                                        break 'outer;
+                                    }
                                 } else if let Some(reason) = detect_json_runaway(&prose_acc) {
                                     tracing::warn!(reason, "aborting runaway JSON SSE stream");
                                     aborted_runaway = true;
@@ -168,6 +203,13 @@ impl OpenAiCompatProvider {
                         }
                     }
                 }
+            }
+
+            if !saw_finish_reason && last_delta_at.elapsed() >= STREAM_CHUNK_IDLE_TIMEOUT {
+                return Err(CoreError::LlmStream(format!(
+                    "OpenAI SSE stream produced no content/finish delta for {}s",
+                    STREAM_CHUNK_IDLE_TIMEOUT.as_secs()
+                )));
             }
         }
 
@@ -400,6 +442,17 @@ impl LlmProvider for OpenAiCompatProvider {
         schema_name: &str,
         json_schema: serde_json::Value,
     ) -> CoreResult<(String, LlmResponseMeta)> {
+        self.generate_json_raw_cancellable(req, schema_name, json_schema, CancellationToken::new())
+            .await
+    }
+
+    async fn generate_json_raw_cancellable(
+        &self,
+        req: LlmRequest,
+        schema_name: &str,
+        json_schema: serde_json::Value,
+        cancel: CancellationToken,
+    ) -> CoreResult<(String, LlmResponseMeta)> {
         let started = Instant::now();
         let url = format!("{}/chat/completions", self.base_url);
 
@@ -441,12 +494,19 @@ impl LlmProvider for OpenAiCompatProvider {
             chat_template_kwargs,
         };
 
-        let resp = self
+        let request_builder = self
             .apply_auth(self.client.post(&url))
             .header(CONTENT_TYPE, "application/json")
-            .json(&body)
-            .send()
-            .await?;
+            .json(&body);
+
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(CoreError::Cancelled(
+                    "LLM structured request cancelled".to_string(),
+                ));
+            }
+            res = request_builder.send() => res?,
+        };
 
         let status = resp.status();
         if !status.is_success() {
@@ -464,17 +524,24 @@ impl LlmProvider for OpenAiCompatProvider {
             .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
 
         if is_sse {
-            return Self::consume_sse_response(
-                resp,
-                req.model,
-                started,
-                None,
-                CancellationToken::new(),
-            )
-            .await;
+            let (prose, meta) =
+                Self::consume_sse_response(resp, req.model, started, None, cancel).await?;
+            if meta.finish_reason == "cancelled" {
+                return Err(CoreError::Cancelled(
+                    "LLM structured stream cancelled".to_string(),
+                ));
+            }
+            return Ok((prose, meta));
         }
 
-        let parsed: NonStreamChatResponse = resp.json().await?;
+        let parsed: NonStreamChatResponse = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(CoreError::Cancelled(
+                    "LLM structured response cancelled".to_string(),
+                ));
+            }
+            res = resp.json() => res?,
+        };
         let choice =
             parsed.choices.into_iter().next().ok_or_else(|| {
                 CoreError::LlmStream("empty choices in OpenAI response".to_string())

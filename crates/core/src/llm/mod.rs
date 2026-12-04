@@ -22,6 +22,7 @@ use crate::llm::openai_compat::OpenAiCompatProvider;
 use crate::llm::watchdog::{RepetitionWatchdog, WatchdogConfig, WatchdogVerdict};
 
 const MAX_STRUCTURED_RETRIES: u32 = 2;
+const MAX_REASONING_CHARS: usize = 6_000;
 
 /// Chat message role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +138,22 @@ pub trait LlmProvider: Send + Sync {
         json_schema: serde_json::Value,
     ) -> CoreResult<(String, LlmResponseMeta)>;
 
+    /// Executes a cancellable structured JSON completion constrained by `json_schema`.
+    async fn generate_json_raw_cancellable(
+        &self,
+        req: LlmRequest,
+        schema_name: &str,
+        json_schema: serde_json::Value,
+        cancel: CancellationToken,
+    ) -> CoreResult<(String, LlmResponseMeta)> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled(
+                "LLM structured request cancelled".to_string(),
+            ));
+        }
+        self.generate_json_raw(req, schema_name, json_schema).await
+    }
+
     /// Checks endpoint reachability and lists currently loaded/available models.
     async fn health_check(&self) -> CoreResult<ProviderHealth>;
 
@@ -153,15 +170,27 @@ pub trait LlmProviderExt: LlmProvider {
         &self,
         req: LlmRequest,
         schema_name: &str,
+    ) -> CoreResult<(T, LlmResponseMeta)> {
+        self.generate_structured_cancellable(req, schema_name, CancellationToken::new())
+            .await
+    }
+
+    /// Generates and deserializes a typed JSON value `T` with cooperative cancellation.
+    async fn generate_structured_cancellable<T: DeserializeOwned + JsonSchema + Send>(
+        &self,
+        req: LlmRequest,
+        schema_name: &str,
+        cancel: CancellationToken,
     ) -> CoreResult<(T, LlmResponseMeta)>;
 }
 
 #[async_trait]
 impl<P: LlmProvider + ?Sized> LlmProviderExt for P {
-    async fn generate_structured<T: DeserializeOwned + JsonSchema + Send>(
+    async fn generate_structured_cancellable<T: DeserializeOwned + JsonSchema + Send>(
         &self,
         req: LlmRequest,
         schema_name: &str,
+        cancel: CancellationToken,
     ) -> CoreResult<(T, LlmResponseMeta)> {
         let settings = schemars::gen::SchemaSettings::draft07().with(|s| {
             s.inline_subschemas = true;
@@ -180,8 +209,18 @@ impl<P: LlmProvider + ?Sized> LlmProviderExt for P {
         let mut last_raw = String::new();
 
         for attempt in 1..=total_attempts {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled(
+                    "LLM structured request cancelled".to_string(),
+                ));
+            }
             let (raw_text, meta) = self
-                .generate_json_raw(working_req.clone(), schema_name, schema_value.clone())
+                .generate_json_raw_cancellable(
+                    working_req.clone(),
+                    schema_name,
+                    schema_value.clone(),
+                    cancel.clone(),
+                )
                 .await?;
 
             let candidate = thinking::extract_json_payload(&raw_text);
@@ -283,17 +322,31 @@ where
 
     let stream_fut = provider.generate_stream(req, tx, child_cancel.clone());
     let consume_fut = async {
-        let mut watchdog = RepetitionWatchdog::new(watchdog_cfg);
+        let mut watchdog = RepetitionWatchdog::new(watchdog_cfg.clone());
+        let mut reasoning_watchdog = RepetitionWatchdog::new(watchdog_cfg);
         let mut reasoning = String::new();
+        let mut reasoning_chars = 0_usize;
         let mut abort_reason: Option<String> = None;
 
         while let Some(chunk) = rx.recv().await {
             on_chunk(&chunk);
-            if chunk.is_reasoning {
-                reasoning.push_str(&chunk.delta);
+            if abort_reason.is_some() {
                 continue;
             }
-            if abort_reason.is_some() {
+            if chunk.is_reasoning {
+                reasoning.push_str(&chunk.delta);
+                reasoning_chars += chunk.delta.chars().count();
+                if reasoning_chars > MAX_REASONING_CHARS {
+                    abort_reason = Some(format!(
+                        "reasoning block exceeded {MAX_REASONING_CHARS} chars safety ceiling"
+                    ));
+                    child_cancel.cancel();
+                } else if let WatchdogVerdict::RepetitionDetected { reason, .. } =
+                    reasoning_watchdog.push(&chunk.delta)
+                {
+                    abort_reason = Some(format!("reasoning loop detected: {reason}"));
+                    child_cancel.cancel();
+                }
                 continue;
             }
 
@@ -343,4 +396,91 @@ where
         repetition_aborted,
         abort_reason,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ReasoningLoopMock;
+
+    #[async_trait]
+    impl LlmProvider for ReasoningLoopMock {
+        async fn generate_stream(
+            &self,
+            req: LlmRequest,
+            tx: mpsc::Sender<StreamChunk>,
+            cancel: CancellationToken,
+        ) -> CoreResult<LlmResponseMeta> {
+            for _ in 0..30 {
+                if cancel.is_cancelled() {
+                    return Ok(LlmResponseMeta {
+                        model: req.model,
+                        finish_reason: "cancelled".to_string(),
+                        usage: None,
+                        elapsed_ms: 5,
+                        reasoning_text: String::new(),
+                    });
+                }
+                let _ = tx
+                    .send(StreamChunk {
+                        delta: "반복되는 내부 추론 문장입니다. ".to_string(),
+                        is_reasoning: true,
+                    })
+                    .await;
+            }
+            Ok(LlmResponseMeta {
+                model: req.model,
+                finish_reason: "stop".to_string(),
+                usage: None,
+                elapsed_ms: 5,
+                reasoning_text: String::new(),
+            })
+        }
+
+        async fn generate_json_raw(
+            &self,
+            _req: LlmRequest,
+            _schema_name: &str,
+            _json_schema: serde_json::Value,
+        ) -> CoreResult<(String, LlmResponseMeta)> {
+            unreachable!()
+        }
+
+        async fn health_check(&self) -> CoreResult<ProviderHealth> {
+            unreachable!()
+        }
+
+        async fn list_models(&self) -> CoreResult<Vec<ModelInfo>> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_with_watchdog_aborts_runaway_reasoning_loop() {
+        let req = LlmRequest {
+            model: "mock".to_string(),
+            messages: vec![ChatMessage::user("테스트")],
+            sampling: SamplingPreset::outline(512),
+            num_ctx: None,
+            stop: Vec::new(),
+        };
+        let out = stream_with_watchdog(
+            &ReasoningLoopMock,
+            req,
+            WatchdogConfig::default(),
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert!(out.repetition_aborted);
+        assert_eq!(out.meta.finish_reason, "repetition_aborted");
+        assert!(out
+            .abort_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("reasoning"));
+    }
 }
