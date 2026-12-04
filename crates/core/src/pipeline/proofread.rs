@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::{ModelProfile, SamplingPreset};
 use crate::db::models::{
@@ -78,6 +79,24 @@ pub async fn proofread_chapter(
     chapter_number: i64,
     cfg: &ProofreadConfig,
 ) -> CoreResult<ProofreadChapterSummary> {
+    proofread_chapter_cancellable(
+        ctx,
+        project_id,
+        chapter_number,
+        cfg,
+        CancellationToken::new(),
+    )
+    .await
+}
+
+/// Cancellable variant of [`proofread_chapter`].
+pub async fn proofread_chapter_cancellable(
+    ctx: &PipelineContext<'_>,
+    project_id: i64,
+    chapter_number: i64,
+    cfg: &ProofreadConfig,
+    cancel: CancellationToken,
+) -> CoreResult<ProofreadChapterSummary> {
     let project = ctx.db.get_project(project_id).await?;
     let profile: ModelProfile = serde_json::from_str(&project.model_profile_json)?;
     let chapter = ctx.db.get_chapter(project_id, chapter_number).await?;
@@ -115,6 +134,11 @@ pub async fn proofread_chapter(
     let mut rejected_count = 0_usize;
 
     for chunk_range in chunks {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled(format!(
+                "proofread cancelled during chapter {chapter_number}"
+            )));
+        }
         let start_idx = chunk_range.0;
         let end_idx = chunk_range.1;
 
@@ -160,7 +184,11 @@ pub async fn proofread_chapter(
 
         let (patch_list, _) = ctx
             .provider
-            .generate_structured::<ProofreadPatchList>(req, "ProofreadPatchList")
+            .generate_structured_cancellable::<ProofreadPatchList>(
+                req,
+                "ProofreadPatchList",
+                cancel.clone(),
+            )
             .await?;
 
         for patch in patch_list.patches {
@@ -360,11 +388,34 @@ pub async fn proofread_all_chapters(
     project_id: i64,
     cfg: &ProofreadConfig,
 ) -> CoreResult<Vec<ProofreadChapterSummary>> {
+    proofread_all_chapters_cancellable(ctx, project_id, cfg, CancellationToken::new()).await
+}
+
+/// Cancellable variant of [`proofread_all_chapters`].
+pub async fn proofread_all_chapters_cancellable(
+    ctx: &PipelineContext<'_>,
+    project_id: i64,
+    cfg: &ProofreadConfig,
+    cancel: CancellationToken,
+) -> CoreResult<Vec<ProofreadChapterSummary>> {
     let chapters = ctx.db.list_chapters(project_id).await?;
     let mut results = Vec::new();
     for ch in chapters {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled(format!(
+                "proofread cancelled before chapter {}",
+                ch.chapter_number
+            )));
+        }
         if !ch.draft_content.trim().is_empty() {
-            let summary = proofread_chapter(ctx, project_id, ch.chapter_number, cfg).await?;
+            let summary = proofread_chapter_cancellable(
+                ctx,
+                project_id,
+                ch.chapter_number,
+                cfg,
+                cancel.clone(),
+            )
+            .await?;
             results.push(summary);
         }
     }

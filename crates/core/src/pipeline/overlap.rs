@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::{ModelProfile, SamplingPreset};
 use crate::db::models::{
@@ -73,6 +74,16 @@ pub async fn audit_project_overlaps(
     ctx: &PipelineContext<'_>,
     project_id: i64,
     opts: &OverlapAuditOptions,
+) -> CoreResult<OverlapAuditSummary> {
+    audit_project_overlaps_cancellable(ctx, project_id, opts, CancellationToken::new()).await
+}
+
+/// Cancellable variant of [`audit_project_overlaps`].
+pub async fn audit_project_overlaps_cancellable(
+    ctx: &PipelineContext<'_>,
+    project_id: i64,
+    opts: &OverlapAuditOptions,
+    cancel: CancellationToken,
 ) -> CoreResult<OverlapAuditSummary> {
     let project = ctx.db.get_project(project_id).await?;
     let profile: ModelProfile = serde_json::from_str(&project.model_profile_json)?;
@@ -148,6 +159,11 @@ pub async fn audit_project_overlaps(
         );
 
         for group in chapters.windows(win) {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled(
+                    "overlap audit cancelled during batch window".to_string(),
+                ));
+            }
             let range_label = format!(
                 "{}-{}",
                 group.first().unwrap().chapter_number,
@@ -183,6 +199,7 @@ pub async fn audit_project_overlaps(
                     "BATCH_WINDOW",
                     &range_label,
                     &segments,
+                    cancel.clone(),
                 )
                 .await?;
                 findings.extend(semantic);
@@ -274,6 +291,11 @@ pub async fn audit_project_overlaps(
 
         if opts.use_llm_semantic {
             for batch in slices.chunks(4) {
+                if cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled(
+                        "overlap audit cancelled during slice comparison".to_string(),
+                    ));
+                }
                 let range_label = format!(
                     "{}-{}",
                     batch.first().unwrap().chapter_number,
@@ -303,6 +325,7 @@ pub async fn audit_project_overlaps(
                     "SLICE_COMPARE",
                     &range_label,
                     &segments,
+                    cancel.clone(),
                 )
                 .await?;
                 findings.extend(semantic);
@@ -486,6 +509,7 @@ fn compare_episode_slices(slices: &[EpisodeSlices], threshold: f64) -> (Vec<Over
     (findings, max_sim)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_llm_overlap_check(
     ctx: &PipelineContext<'_>,
     model: &str,
@@ -494,6 +518,7 @@ async fn run_llm_overlap_check(
     check_mode: &str,
     chapter_range: &str,
     segments: &[serde_json::Value],
+    cancel: CancellationToken,
 ) -> CoreResult<Vec<OverlapFinding>> {
     let prompt = ctx.prompts.render(
         "overlap_audit.j2",
@@ -519,7 +544,11 @@ async fn run_llm_overlap_check(
 
     let (resp, _) = ctx
         .provider
-        .generate_structured::<LlmOverlapAuditResponse>(req, "LlmOverlapAuditResponse")
+        .generate_structured_cancellable::<LlmOverlapAuditResponse>(
+            req,
+            "LlmOverlapAuditResponse",
+            cancel,
+        )
         .await?;
 
     if resp.has_issues {

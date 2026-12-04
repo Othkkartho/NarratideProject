@@ -450,10 +450,10 @@ pub async fn draft_chapter(
         file_path: draft_path.display().to_string(),
     });
 
-    extract_post_chapter(ctx, project_id, chapter_number).await?;
+    extract_post_chapter_cancellable(ctx, project_id, chapter_number, cancel.clone()).await?;
 
     if chapter_number % 5 == 0 {
-        generate_arc_summary(ctx, project_id, chapter_number).await?;
+        generate_arc_summary_cancellable(ctx, project_id, chapter_number, cancel.clone()).await?;
     }
 
     ctx.events.emit(PipelineEvent::StageCompleted {
@@ -496,6 +496,17 @@ pub async fn extract_post_chapter(
     project_id: i64,
     chapter_number: i64,
 ) -> CoreResult<()> {
+    extract_post_chapter_cancellable(ctx, project_id, chapter_number, CancellationToken::new())
+        .await
+}
+
+/// Cancellable variant of [`extract_post_chapter`].
+pub async fn extract_post_chapter_cancellable(
+    ctx: &PipelineContext<'_>,
+    project_id: i64,
+    chapter_number: i64,
+    cancel: CancellationToken,
+) -> CoreResult<()> {
     let project = ctx.db.get_project(project_id).await?;
     let profile: ModelProfile = serde_json::from_str(&project.model_profile_json)?;
     let chapter = ctx.db.get_chapter(project_id, chapter_number).await?;
@@ -535,7 +546,11 @@ pub async fn extract_post_chapter(
 
     let (extracted, _) = ctx
         .provider
-        .generate_structured::<PostChapterExtraction>(req, "PostChapterExtraction")
+        .generate_structured_cancellable::<PostChapterExtraction>(
+            req,
+            "PostChapterExtraction",
+            cancel,
+        )
         .await?;
 
     ctx.db
@@ -618,6 +633,16 @@ pub async fn generate_arc_summary(
     project_id: i64,
     end_chapter: i64,
 ) -> CoreResult<()> {
+    generate_arc_summary_cancellable(ctx, project_id, end_chapter, CancellationToken::new()).await
+}
+
+/// Cancellable variant of [`generate_arc_summary`].
+pub async fn generate_arc_summary_cancellable(
+    ctx: &PipelineContext<'_>,
+    project_id: i64,
+    end_chapter: i64,
+    cancel: CancellationToken,
+) -> CoreResult<()> {
     let start_chapter = (end_chapter - 4).max(1);
     let arc_index = ((end_chapter - 1) / 5) + 1;
     let project = ctx.db.get_project(project_id).await?;
@@ -664,7 +689,7 @@ pub async fn generate_arc_summary(
 
     let (arc_out, _) = ctx
         .provider
-        .generate_structured::<ArcSummaryOutput>(req, "ArcSummaryOutput")
+        .generate_structured_cancellable::<ArcSummaryOutput>(req, "ArcSummaryOutput", cancel)
         .await?;
 
     ctx.db
