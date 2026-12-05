@@ -19,67 +19,148 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-release:
-    name: Build (${{ matrix.target_name }})
+  prepare:
+    name: Determine Release Version
+    runs-on: windows-latest
+    timeout-minutes: 10
+    outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version and check tag
+        id: meta
+        shell: pwsh
+        run: |
+          $raw = Get-Content Cargo.toml -Raw
+          if ($raw -notmatch '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            Write-Error "Failed to read workspace version from Cargo.toml"
+            exit 1
+          }
+          $version = $matches[1].Trim()
+          $tag = "v$version"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
+
+          if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch" -or $env:GITHUB_REF -like "refs/tags/v*") {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "should_release=true"
+          } else {
+            $existing = git ls-remote --tags origin "refs/tags/$tag"
+            if ($existing -match [regex]::Escape($tag)) {
+              Write-Host "Tag $tag already exists; skipping automatic release."
+              Add-Content -Path $env:GITHUB_OUTPUT -Value "should_release=false"
+            } else {
+              Write-Host "Tag $tag does not exist yet; triggering release."
+              Add-Content -Path $env:GITHUB_OUTPUT -Value "should_release=true"
+            }
+          }
+
+  build-assets:
+    name: Build Portable Archives (${{ matrix.target_name }})
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
             target_name: windows-x86_64
-            cli_bin: narratide.exe
-            desktop_bin: narratide-desktop.exe
-            archive_ext: zip
-          - os: macos-latest
-            target_name: macos-universal
-            cli_bin: narratide
-            desktop_bin: narratide-desktop
-            archive_ext: tar.gz
-          - os: ubuntu-latest
-            target_name: linux-x86_64
-            cli_bin: narratide
-            desktop_bin: narratide-desktop
-            archive_ext: tar.gz
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Install Linux desktop dependencies
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
 
       - name: Build release binaries
         run: cargo build --release -p narratide-cli -p narratide-desktop
 
-      - name: Package Windows archive
-        if: matrix.os == 'windows-latest'
+      - name: Package Windows zip archive
         shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target_name }}
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/release/${{ matrix.cli_bin }}" "dist/${{ matrix.cli_bin }}"
-          Copy-Item "target/release/${{ matrix.desktop_bin }}" "dist/${{ matrix.desktop_bin }}"
-          Compress-Archive -Path "dist/*" -DestinationPath "narratide-${{ github.ref_name }}-${{ matrix.target_name }}.zip"
+          $pkg = "narratide-v$($env:VERSION)-$($env:TARGET)"
+          $stage = "staging/$pkg"
+          New-Item -ItemType Directory -Force -Path $stage, "artifacts" | Out-Null
+          Copy-Item "target/release/narratide.exe" "$stage/narratide.exe"
+          Copy-Item "target/release/narratide-desktop.exe" "$stage/narratide-desktop.exe"
+          if (Test-Path "LICENSE") {
+            Copy-Item "LICENSE" "$stage/LICENSE"
+          }
+          Compress-Archive -Path $stage -DestinationPath "artifacts/$pkg.zip" -Force
 
-      - name: Package Unix archive
-        if: matrix.os != 'windows-latest'
-        run: |
-          mkdir -p dist
-          cp "target/release/${{ matrix.cli_bin }}" "dist/${{ matrix.cli_bin }}"
-          cp "target/release/${{ matrix.desktop_bin }}" "dist/${{ matrix.desktop_bin }}"
-          tar -czvf "narratide-${{ github.ref_name }}-${{ matrix.target_name }}.tar.gz" -C dist "${{ matrix.cli_bin }}" "${{ matrix.desktop_bin }}"
-
-      - name: Upload Release Assets
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+      - name: Upload portable archives
+        uses: actions/upload-artifact@v7
         with:
-          files: narratide-${{ github.ref_name }}-${{ matrix.target_name }}.${{ matrix.archive_ext }}
+          name: release-${{ matrix.target_name }}
+          path: artifacts/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [ prepare, build-assets ]
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Build release notes
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          $version = $env:VERSION
+          $tag = $env:TAG
+          $section = "Narratide $tag release."
+
+          if (Test-Path "CHANGELOG.md") {
+            $changelog = Get-Content "CHANGELOG.md" -Raw
+            $escaped = [regex]::Escape($version)
+            if ($changelog -match "(?ms)## \[$escaped\][^\r\n]*\r?\n(.*?)(?=\r?\n## \[|$)") {
+              $section = $matches[1].Trim()
+            }
+          } else {
+            $prevTag = git describe --tags --abbrev=0 2>$null
+            if ($LASTEXITCODE -eq 0 -and $prevTag) {
+              $commits = git log "$prevTag..HEAD" --oneline --no-merges
+              if ($commits) {
+                $bullets = ($commits | ForEach-Object { "- $_" }) -join "`n"
+                $section = "## Changes since $prevTag`n$bullets"
+              }
+            }
+          }
+
+          $usage = @(
+            "",
+            "---",
+            "",
+            "## 실행 방법 (압축 해제 후 바로 실행)",
+            "- **Windows (`x86_64`)**: `narratide-$tag-windows-x86_64.zip` 압축 해제 후 `narratide-desktop.exe` (GUI) 또는 `narratide.exe` (CLI) 실행 (업데이트: 앱 내 설정 -> 업데이트 확인)"
+          ) -join "`n"
+
+          Set-Content -Path "release-notes.md" -Value "$section`n$usage`n" -Encoding UTF8
+          Get-ChildItem release-assets/
+
+      - name: Create GitHub Release & Upload Assets
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Narratide ${{ needs.prepare.outputs.tag }}
+          body_path: release-notes.md
+          files: release-assets/*
+          make_latest: true
