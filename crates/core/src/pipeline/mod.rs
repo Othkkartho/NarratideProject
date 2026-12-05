@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use regex::Regex;
+use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
@@ -18,6 +19,14 @@ use crate::events::EventBus;
 use crate::llm::LlmProvider;
 use crate::prompt::PromptEngine;
 use crate::storage::ProjectStorage;
+
+pub(crate) fn deserialize_null_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// Shared dependencies injected into all pipeline stages.
 pub struct PipelineContext<'a> {
@@ -226,11 +235,75 @@ pub fn scan_foreign_scripts(text: &str, whitelist: &[String]) -> Vec<ForeignScri
 pub fn scan_meta_artifacts(text: &str) -> Vec<String> {
     static RE_META: OnceLock<Regex> = OnceLock::new();
     let re = RE_META.get_or_init(|| {
-        Regex::new(r"(?m)(^\s*(?:---+|===+|\*\*\*+)\s*$|\[(?:장면|계속|요약|시퀀스)[^\]]*\]|\*\*[^*\n]{1,30}\*\*|^\s*\d+\s*화\s*끝\s*$)").unwrap()
+        Regex::new(r"(?m)(^\s*(?:---+|===+|\*\*\*+)\s*$|^\s*#{1,6}\s+|\[(?:장면|계속|요약|시퀀스)[^\]]*\]|\*\*[^*\n]{1,30}\*\*|^\s*\d+\s*화\s*끝\s*$)").unwrap()
     });
     re.find_iter(text)
         .map(|m| m.as_str().trim().to_string())
         .collect()
+}
+
+/// Strips Markdown syntax (`#` headings, `**`/`__`/`*` emphasis, inline code/fences,
+/// blockquotes, links, horizontal rules, `*` bullets) so output is strictly plain text.
+pub fn strip_markdown_formatting(text: &str) -> String {
+    strip_markdown_inner(text, false)
+}
+
+/// Strips Markdown syntax from novel prose, also removing stray bullet prefixes so only
+/// clean plain-text narrative paragraphs remain.
+pub fn strip_markdown_prose(text: &str) -> String {
+    strip_markdown_inner(text, true)
+}
+
+fn strip_markdown_inner(text: &str, prose_mode: bool) -> String {
+    static RE_FENCE: OnceLock<Regex> = OnceLock::new();
+    static RE_HR: OnceLock<Regex> = OnceLock::new();
+    static RE_HEADING: OnceLock<Regex> = OnceLock::new();
+    static RE_QUOTE: OnceLock<Regex> = OnceLock::new();
+    static RE_STAR_BULLET: OnceLock<Regex> = OnceLock::new();
+    static RE_LINK: OnceLock<Regex> = OnceLock::new();
+    static RE_BOLD_STAR: OnceLock<Regex> = OnceLock::new();
+    static RE_BOLD_UNDER: OnceLock<Regex> = OnceLock::new();
+    static RE_ITALIC_STAR: OnceLock<Regex> = OnceLock::new();
+    static RE_INLINE_CODE: OnceLock<Regex> = OnceLock::new();
+    static RE_MULTI_BLANK: OnceLock<Regex> = OnceLock::new();
+
+    let re_fence = RE_FENCE.get_or_init(|| Regex::new(r"(?m)^[ \t]*```[^\n]*\r?$").unwrap());
+    let re_hr = RE_HR
+        .get_or_init(|| Regex::new(r"(?m)^[ \t]*(?:---+|\*\*\*+|===+|___+)[ \t]*\r?$").unwrap());
+    let re_heading = RE_HEADING.get_or_init(|| Regex::new(r"(?m)^([ \t]*)#{1,6}[ \t]+").unwrap());
+    let re_quote = RE_QUOTE.get_or_init(|| Regex::new(r"(?m)^([ \t]*)>[ \t]?").unwrap());
+    let re_star_bullet =
+        RE_STAR_BULLET.get_or_init(|| Regex::new(r"(?m)^([ \t]*)\*[ \t]+").unwrap());
+    let re_link = RE_LINK.get_or_init(|| Regex::new(r"\[([^\]\n]+)\]\([^)\n]+\)").unwrap());
+    let re_bold_star = RE_BOLD_STAR.get_or_init(|| Regex::new(r"\*\*([^*\n]+)\*\*").unwrap());
+    let re_bold_under = RE_BOLD_UNDER.get_or_init(|| Regex::new(r"__([^_\n]+)__").unwrap());
+    let re_italic_star = RE_ITALIC_STAR.get_or_init(|| Regex::new(r"\*([^*\n]+)\*").unwrap());
+    let re_inline_code = RE_INLINE_CODE.get_or_init(|| Regex::new(r"`([^`\n]+)`").unwrap());
+    let re_multi_blank = RE_MULTI_BLANK.get_or_init(|| Regex::new(r"\n{3,}").unwrap());
+
+    let normalized = text.replace("\r\n", "\n");
+    let s = re_fence.replace_all(&normalized, "");
+    let s = re_hr.replace_all(&s, "");
+    let s = re_heading.replace_all(&s, "$1");
+    let s = re_quote.replace_all(&s, "$1");
+    let s = if prose_mode {
+        re_star_bullet.replace_all(&s, "$1")
+    } else {
+        re_star_bullet.replace_all(&s, "$1- ")
+    };
+    let s = re_link.replace_all(&s, "$1");
+    let s = re_bold_star.replace_all(&s, "$1");
+    let s = re_bold_under.replace_all(&s, "$1");
+    let s = re_italic_star.replace_all(&s, "$1");
+    let s = re_inline_code.replace_all(&s, "$1");
+    let s = s.replace("**", "");
+
+    let cleaned_lines: Vec<&str> = s.lines().map(str::trim_end).collect();
+    let joined = cleaned_lines.join("\n");
+    re_multi_blank
+        .replace_all(&joined, "\n\n")
+        .trim()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -283,5 +356,26 @@ mod tests {
 
         let meta = "본문입니다.\n---\n[장면 전환]\n다음 문장.";
         assert_eq!(scan_meta_artifacts(meta).len(), 2);
+    }
+
+    #[test]
+    fn strips_markdown_headings_bold_italic_rules_and_preserves_korean_prose() {
+        let md_synopsis = "### 1. 배경 설정\n*   **공간적 배경**: 제국의 최북단 `백야 관문`.\n---\n> *차가운 바람*이 불었다.";
+        let plain_syn = strip_markdown_formatting(md_synopsis);
+        assert!(!plain_syn.contains("###"));
+        assert!(!plain_syn.contains("**"));
+        assert!(!plain_syn.contains('`'));
+        assert!(!plain_syn.contains("---"));
+        assert!(!plain_syn.contains('>'));
+        assert!(plain_syn.contains("1. 배경 설정"));
+        assert!(plain_syn.contains("- 공간적 배경: 제국의 최북단 백야 관문."));
+        assert!(plain_syn.contains("차가운 바람이 불었다."));
+
+        let md_prose = "## 1화\n\n“괜찮아?” **이안**이 *조용히* 물었다.\n***\n* 눈발이 흩날렸다.";
+        let plain_prose = strip_markdown_prose(md_prose);
+        assert!(!plain_prose.contains("##"));
+        assert!(!plain_prose.contains('*'));
+        assert!(plain_prose.contains("“괜찮아?” 이안이 조용히 물었다."));
+        assert!(plain_prose.contains("눈발이 흩날렸다."));
     }
 }

@@ -18,7 +18,7 @@ use crate::events::PipelineEvent;
 use crate::genre::format_glossary_for_prompt;
 use crate::llm::watchdog::WatchdogConfig;
 use crate::llm::{stream_with_watchdog, ChatMessage, LlmProvider, LlmProviderExt, LlmRequest};
-use crate::pipeline::PipelineContext;
+use crate::pipeline::{strip_markdown_formatting, PipelineContext};
 use crate::prompt::PromptEngine;
 use crate::storage::ProjectStorage;
 
@@ -414,8 +414,9 @@ pub async fn generate_synopsis(
         })
         .await;
 
-    // Persist the raw synopsis text immediately so it is never lost.
-    let _ = ctx.storage.write_synopsis(&out.prose, None)?;
+    // Persist plain-text synopsis immediately so it is never lost.
+    let clean_synopsis = strip_markdown_formatting(&out.prose);
+    let _ = ctx.storage.write_synopsis(&clean_synopsis, None)?;
 
     if out.repetition_aborted {
         ctx.events.emit(PipelineEvent::RepetitionWarning {
@@ -429,7 +430,7 @@ pub async fn generate_synopsis(
         });
     }
 
-    if out.prose.trim().is_empty() {
+    if clean_synopsis.trim().is_empty() {
         return Err(CoreError::LlmStream(
             "synopsis generation produced empty prose".to_string(),
         ));
@@ -437,7 +438,7 @@ pub async fn generate_synopsis(
 
     // Parse and persist metadata deterministically without a secondary LLM JSON call,
     // preventing Stage 2 infinite JSON loops on local quantized models.
-    let updated = persist_synopsis_text(ctx.db, ctx.storage, &project, &out.prose).await?;
+    let updated = persist_synopsis_text(ctx.db, ctx.storage, &project, &clean_synopsis).await?;
     ctx.db
         .update_project_stage(project.id, ProjectStage::SynopsisReview)
         .await?;
@@ -493,13 +494,14 @@ async fn persist_synopsis_text(
     project: &Project,
     synopsis_text: &str,
 ) -> CoreResult<Project> {
-    let mut extracted = parse_synopsis_markdown(synopsis_text);
+    let plain_synopsis = strip_markdown_formatting(synopsis_text);
+    let mut extracted = parse_synopsis_markdown(&plain_synopsis);
     if !project.genre.trim().is_empty() {
         extracted.genre = project.genre.clone();
     }
 
     let structured_json = serde_json::to_string_pretty(&extracted)?;
-    let synopsis_hash = storage.write_synopsis(synopsis_text, Some(&structured_json))?;
+    let synopsis_hash = storage.write_synopsis(&plain_synopsis, Some(&structured_json))?;
 
     let updated_project = db
         .update_project_synopsis(
@@ -509,7 +511,7 @@ async fn persist_synopsis_text(
                 pov: extracted.pov,
                 style_guide: extracted.style_guide,
                 worldbuilding: extracted.worldbuilding,
-                synopsis_text: synopsis_text.to_string(),
+                synopsis_text: plain_synopsis,
                 synopsis_hash,
             },
         )

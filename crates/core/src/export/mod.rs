@@ -1,26 +1,27 @@
-//! Stage 6: Manuscript export into unified `.txt` and `.md` files.
+//! Stage 6: Manuscript export into a unified plain-text (`.txt`) file.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use crate::db::Database;
 use crate::error::{CoreError, CoreResult};
+use crate::pipeline::strip_markdown_prose;
 use crate::storage::ProjectStorage;
 
-/// Output file format for full-manuscript export.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Output file format for full-manuscript export (plain text only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExportFormat {
+    #[default]
     Txt,
-    Markdown,
 }
 
 /// Merges all available episodes (preferring revised text, falling back to draft)
-/// into `06_export/<slug>_complete.{txt,md}`.
+/// into `06_export/<slug>_complete.txt` without any Markdown formatting.
 pub async fn export_project(
     db: &Database,
     storage: &ProjectStorage,
     project_id: i64,
-    format: ExportFormat,
+    _format: ExportFormat,
 ) -> CoreResult<PathBuf> {
     let project = db.get_project(project_id).await?;
     let chapters = db.list_chapters(project_id).await?;
@@ -31,60 +32,50 @@ pub async fn export_project(
     }
 
     let mut out = String::new();
-    match format {
-        ExportFormat::Txt => {
-            let _ = writeln!(&mut out, "{}", project.title);
-            let _ = writeln!(&mut out, "========================================");
-            if !project.genre.is_empty() {
-                let _ = writeln!(&mut out, "장르: {} | 시점: {}", project.genre, project.pov);
+    let _ = writeln!(&mut out, "{}", project.title);
+    let _ = writeln!(&mut out, "========================================");
+    if !project.genre.is_empty() || !project.pov.is_empty() {
+        let _ = writeln!(
+            &mut out,
+            "장르: {} | 시점: {}",
+            if project.genre.is_empty() {
+                "-"
+            } else {
+                &project.genre
+            },
+            if project.pov.is_empty() {
+                "-"
+            } else {
+                &project.pov
             }
-            out.push('\n');
+        );
+    }
+    out.push('\n');
 
-            for ch in &chapters {
-                let body = select_chapter_body(ch);
-                if body.is_empty() {
-                    continue;
-                }
-                let heading = format_chapter_heading(ch.chapter_number, &ch.title);
-                let _ = writeln!(&mut out, "{heading}\n");
-                out.push_str(body);
-                out.push_str("\n\n----------------------------------------\n\n");
-            }
+    let mut chapter_count = 0_usize;
+    for ch in &chapters {
+        let raw_body = select_chapter_body(ch);
+        if raw_body.is_empty() {
+            continue;
         }
-        ExportFormat::Markdown => {
-            let _ = writeln!(&mut out, "# {}\n", project.title);
-            if !project.genre.is_empty() {
-                let _ = writeln!(&mut out, "- 장르: {}", project.genre);
-            }
-            if !project.pov.is_empty() {
-                let _ = writeln!(&mut out, "- 시점: {}", project.pov);
-            }
-            out.push('\n');
-
-            for ch in &chapters {
-                let body = select_chapter_body(ch);
-                if body.is_empty() {
-                    continue;
-                }
-                let heading = format_chapter_heading(ch.chapter_number, &ch.title);
-                let _ = writeln!(&mut out, "## {heading}\n");
-                out.push_str(body);
-                out.push_str("\n\n");
-            }
+        let body = strip_markdown_prose(raw_body);
+        if body.is_empty() {
+            continue;
         }
+        chapter_count += 1;
+        let heading = format_chapter_heading(ch.chapter_number, &ch.title);
+        let _ = writeln!(&mut out, "{heading}\n");
+        out.push_str(&body);
+        out.push_str("\n\n----------------------------------------\n\n");
     }
 
-    if out.trim().is_empty() {
+    if chapter_count == 0 {
         return Err(CoreError::InvalidState(
             "no drafted or revised chapter text available to export".to_string(),
         ));
     }
 
-    let ext = match format {
-        ExportFormat::Txt => "txt",
-        ExportFormat::Markdown => "md",
-    };
-    let file_name = format!("{}_complete.{ext}", project.slug);
+    let file_name = format!("{}_complete.txt", project.slug);
     storage.write_export(&file_name, &out)
 }
 

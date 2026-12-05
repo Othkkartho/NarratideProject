@@ -21,8 +21,8 @@ use crate::error::{CoreError, CoreResult};
 use crate::events::PipelineEvent;
 use crate::llm::{ChatMessage, LlmProviderExt, LlmRequest};
 use crate::pipeline::{
-    compute_ngram_jaccard, head_chars, middle_chars, scan_foreign_scripts, scan_meta_artifacts,
-    tail_chars, PipelineContext,
+    compute_ngram_jaccard, deserialize_null_vec, head_chars, middle_chars, scan_foreign_scripts,
+    scan_meta_artifacts, tail_chars, PipelineContext,
 };
 
 /// Options controlling Stage 5A overlap auditing.
@@ -64,8 +64,9 @@ pub struct OverlapAuditSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 struct LlmOverlapAuditResponse {
-    has_issues: bool,
     #[serde(default)]
+    has_issues: bool,
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     findings: Vec<OverlapFinding>,
 }
 

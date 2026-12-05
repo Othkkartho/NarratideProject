@@ -16,11 +16,12 @@ use crate::error::{CoreError, CoreResult};
 use crate::events::PipelineEvent;
 use crate::genre::format_glossary_for_prompt;
 use crate::llm::{ChatMessage, LlmProviderExt, LlmRequest};
-use crate::pipeline::PipelineContext;
+use crate::pipeline::{deserialize_null_vec, strip_markdown_formatting, PipelineContext};
 
 /// Structured JSON batch returned by `treatment_arc.j2`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ArcTreatmentBatch {
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     pub chapters: Vec<EpisodeTreatmentSpec>,
 }
 
@@ -29,10 +30,11 @@ pub struct ArcTreatmentBatch {
 pub struct EpisodeTreatmentSpec {
     pub chapter_number: i64,
     pub title: String,
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     pub core_events: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     pub key_dialogues: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     pub appearing_characters: Vec<String>,
     #[serde(default)]
     pub chapter_hook: String,
@@ -357,10 +359,11 @@ async fn persist_episode_treatment(
 
 fn format_episode_treatment_text(spec: &EpisodeTreatmentSpec, target_chars: i64) -> String {
     let mut out = String::new();
+    let title = strip_markdown_formatting(&spec.title);
     let _ = writeln!(
         &mut out,
         "[{}편] {} (목표 약 {}자)",
-        spec.chapter_number, spec.title, target_chars
+        spec.chapter_number, title, target_chars
     );
     if !spec.appearing_characters.is_empty() {
         let _ = writeln!(
@@ -371,16 +374,20 @@ fn format_episode_treatment_text(spec: &EpisodeTreatmentSpec, target_chars: i64)
     }
     let _ = writeln!(&mut out, "핵심 사건:");
     for (idx, ev) in spec.core_events.iter().enumerate() {
-        let _ = writeln!(&mut out, "  {}. {}", idx + 1, ev);
+        let _ = writeln!(&mut out, "  {}. {}", idx + 1, strip_markdown_formatting(ev));
     }
     if !spec.key_dialogues.is_empty() {
         let _ = writeln!(&mut out, "핵심 대사:");
         for d in &spec.key_dialogues {
-            let _ = writeln!(&mut out, "  - \"{d}\"");
+            let _ = writeln!(&mut out, "  - \"{}\"", strip_markdown_formatting(d));
         }
     }
     if !spec.chapter_hook.trim().is_empty() {
-        let _ = writeln!(&mut out, "엔딩 훅: {}", spec.chapter_hook);
+        let _ = writeln!(
+            &mut out,
+            "엔딩 훅: {}",
+            strip_markdown_formatting(&spec.chapter_hook)
+        );
     }
     out.trim_end().to_string()
 }
