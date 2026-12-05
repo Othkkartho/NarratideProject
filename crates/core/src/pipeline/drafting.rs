@@ -1,9 +1,12 @@
 //! Stage 4: Beat-by-beat chapter drafting, truncation recovery, length guard,
 //! post-chapter extraction, and 5-chapter arc summaries.
 
+use std::collections::HashSet;
+
 use schemars::JsonSchema;
+use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{ModelProfile, SamplingPreset};
@@ -19,7 +22,8 @@ use crate::llm::{stream_with_watchdog, ChatMessage, LlmProviderExt, LlmRequest};
 use crate::memory::budget::TokenEstimator;
 use crate::memory::MemoryBuilder;
 use crate::pipeline::{
-    compute_ngram_jaccard, is_sentence_incomplete, strip_overlap_prefix, tail_chars,
+    compute_ngram_jaccard, is_placeholder_text, is_sentence_incomplete, parse_plot_thread_values,
+    strip_markdown_formatting, strip_markdown_prose, strip_overlap_prefix, tail_chars,
     PipelineContext,
 };
 
@@ -27,32 +31,178 @@ const MAX_BEAT_ATTEMPTS: u32 = 3;
 const MAX_TRUNCATION_CONTINUATIONS: u32 = 2;
 const POST_BEAT_SIMILARITY_THRESHOLD: f64 = 0.25;
 
+fn deserialize_string_or_null<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(Value::String(s)) => s,
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    })
+}
+
+fn deserialize_opt_string_or_placeholder<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(Value::String(s)) => {
+            let stripped = strip_markdown_formatting(&s);
+            let t = stripped.trim();
+            if is_placeholder_text(t) {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        _ => None,
+    })
+}
+
+fn deserialize_string_vec_or_null<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    let mut out = Vec::new();
+    match val {
+        Some(Value::Array(items)) => {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    let stripped = strip_markdown_formatting(s);
+                    let t = stripped.trim();
+                    if !is_placeholder_text(t) {
+                        out.push(t.to_string());
+                    }
+                }
+            }
+        }
+        Some(Value::String(s)) => {
+            let stripped = strip_markdown_formatting(&s);
+            let t = stripped.trim();
+            if !is_placeholder_text(t) {
+                out.push(t.to_string());
+            }
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
+fn deserialize_plot_thread_specs<'de, D>(
+    deserializer: D,
+) -> Result<Vec<NewPlotThreadSpec>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(parse_plot_thread_values(val)
+        .into_iter()
+        .map(|(title, description)| NewPlotThreadSpec { title, description })
+        .collect())
+}
+
+fn deserialize_character_deltas<'de, D>(
+    deserializer: D,
+) -> Result<Vec<CharacterStateDelta>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    let mut out = Vec::new();
+    let items = match val {
+        Some(Value::Array(arr)) => arr,
+        Some(obj @ Value::Object(_)) => vec![obj],
+        _ => return Ok(out),
+    };
+
+    for item in items {
+        if item.is_object() {
+            if let Ok(delta) = serde_json::from_value::<CharacterStateDelta>(item) {
+                if !is_placeholder_text(&delta.name) {
+                    out.push(delta);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn deserialize_resolved_titles<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    let mut out = Vec::new();
+    let items = match val {
+        Some(Value::Array(arr)) => arr,
+        Some(other @ (Value::String(_) | Value::Object(_))) => vec![other],
+        _ => return Ok(out),
+    };
+
+    for item in items {
+        match item {
+            Value::String(s) => {
+                let stripped = strip_markdown_formatting(&s);
+                let t = stripped.trim();
+                if !is_placeholder_text(t) {
+                    out.push(t.to_string());
+                }
+            }
+            Value::Object(map) => {
+                if let Some(t) = map
+                    .get("title")
+                    .or_else(|| map.get("name"))
+                    .and_then(|v| v.as_str())
+                {
+                    let stripped = strip_markdown_formatting(t);
+                    let trimmed = stripped.trim();
+                    if !is_placeholder_text(trimmed) {
+                        out.push(trimmed.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 /// Structured metadata extracted after completing a chapter (`post_extract.j2`).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PostChapterExtraction {
+    #[serde(default, deserialize_with = "deserialize_string_or_null")]
     pub summary_detailed: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_null")]
     pub summary_brief: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_character_deltas")]
     pub character_updates: Vec<CharacterStateDelta>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_plot_thread_specs")]
     pub new_plot_threads: Vec<NewPlotThreadSpec>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_resolved_titles")]
     pub resolved_plot_threads: Vec<String>,
 }
 
 /// Dynamic state delta for an appearing character after a chapter finishes.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CharacterStateDelta {
+    #[serde(default, deserialize_with = "deserialize_string_or_null")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_placeholder")]
     pub location: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_placeholder")]
     pub condition: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_vec_or_null")]
     pub inventory_added: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_vec_or_null")]
     pub inventory_removed: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_placeholder")]
     pub current_goal: Option<String>,
 }
 
@@ -60,12 +210,14 @@ pub struct CharacterStateDelta {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct NewPlotThreadSpec {
     pub title: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_null")]
     pub description: String,
 }
 
 /// Structured 5-chapter arc compression output (`arc_summary.j2`).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ArcSummaryOutput {
+    #[serde(default, deserialize_with = "deserialize_string_or_null")]
     pub summary_text: String,
 }
 
@@ -405,6 +557,7 @@ pub async fn draft_chapter(
             break;
         }
 
+        accepted_prose = strip_markdown_prose(&accepted_prose);
         if accepted_prose.trim().is_empty() {
             ctx.db.fail_beat(beat.id, &accepted_finish_reason).await?;
             return Err(CoreError::LlmStream(format!(
@@ -433,7 +586,7 @@ pub async fn draft_chapter(
         completed_texts.push(accepted_prose);
     }
 
-    let draft_content = completed_texts.join("\n\n");
+    let draft_content = strip_markdown_prose(&completed_texts.join("\n\n"));
     let draft_chars = TokenEstimator::count_chars(&draft_content) as i64;
     let ending_tail = tail_chars(&draft_content, 700);
 
@@ -456,10 +609,52 @@ pub async fn draft_chapter(
         file_path: draft_path.display().to_string(),
     });
 
-    extract_post_chapter_cancellable(ctx, project_id, chapter_number, cancel.clone()).await?;
+    if let Err(err) =
+        extract_post_chapter_cancellable(ctx, project_id, chapter_number, cancel.clone()).await
+    {
+        if matches!(err, CoreError::Cancelled(_)) {
+            return Err(err);
+        }
+        tracing::warn!(
+            chapter_number,
+            error = %err,
+            "post-chapter structured extraction failed; saving deterministic fallback summary"
+        );
+        ctx.events.emit(PipelineEvent::Error {
+            stage: format!("post_extract_ep_{chapter_number}"),
+            recoverable: true,
+            message: format!(
+                "{chapter_number}편 사후 요약 추출 실패(폴백 요약 저장 후 계속 진행): {err}"
+            ),
+        });
+        let (detailed, brief) = fallback_chapter_summaries(&draft_content);
+        let _ = ctx
+            .db
+            .save_chapter_summaries(chapter.id, &detailed, &brief)
+            .await;
+    }
 
     if chapter_number % 5 == 0 {
-        generate_arc_summary_cancellable(ctx, project_id, chapter_number, cancel.clone()).await?;
+        if let Err(err) =
+            generate_arc_summary_cancellable(ctx, project_id, chapter_number, cancel.clone()).await
+        {
+            if matches!(err, CoreError::Cancelled(_)) {
+                return Err(err);
+            }
+            tracing::warn!(
+                chapter_number,
+                error = %err,
+                "5-chapter arc summary generation failed; saving deterministic fallback arc summary"
+            );
+            ctx.events.emit(PipelineEvent::Error {
+                stage: format!("arc_summary_ep_{chapter_number}"),
+                recoverable: true,
+                message: format!(
+                    "{chapter_number}편 아크 요약 실패(폴백 요약 저장 후 계속 진행): {err}"
+                ),
+            });
+            let _ = save_fallback_arc_summary(ctx, project_id, chapter_number).await;
+        }
     }
 
     ctx.events.emit(PipelineEvent::StageCompleted {
@@ -559,12 +754,26 @@ pub async fn extract_post_chapter_cancellable(
         )
         .await?;
 
+    let (fallback_detailed, fallback_brief) = fallback_chapter_summaries(&chapter.draft_content);
+    let summary_detailed = {
+        let cleaned = strip_markdown_formatting(&extracted.summary_detailed);
+        if is_placeholder_text(&cleaned) {
+            fallback_detailed
+        } else {
+            cleaned
+        }
+    };
+    let summary_brief = {
+        let cleaned = strip_markdown_formatting(&extracted.summary_brief);
+        if is_placeholder_text(&cleaned) {
+            fallback_brief
+        } else {
+            cleaned
+        }
+    };
+
     ctx.db
-        .save_chapter_summaries(
-            chapter.id,
-            &extracted.summary_detailed,
-            &extracted.summary_brief,
-        )
+        .save_chapter_summaries(chapter.id, &summary_detailed, &summary_brief)
         .await?;
 
     for delta in extracted.character_updates {
@@ -604,13 +813,18 @@ pub async fn extract_post_chapter_cancellable(
     }
 
     let all_threads = ctx.db.list_all_plot_threads(project_id).await?;
+    let mut seen_titles: HashSet<String> = all_threads.iter().map(|t| t.title.clone()).collect();
     for new_t in extracted.new_plot_threads {
-        if !new_t.title.trim().is_empty() && !all_threads.iter().any(|t| t.title == new_t.title) {
+        let clean_title = strip_markdown_formatting(&new_t.title).trim().to_string();
+        let clean_desc = strip_markdown_formatting(&new_t.description)
+            .trim()
+            .to_string();
+        if !is_placeholder_text(&clean_title) && seen_titles.insert(clean_title.clone()) {
             ctx.db
                 .create_plot_thread(&NewPlotThread {
                     project_id,
-                    title: new_t.title,
-                    description: new_t.description,
+                    title: clean_title,
+                    description: clean_desc,
                     introduced_chapter: chapter_number,
                     status: PlotThreadStatus::Open,
                 })
@@ -619,7 +833,16 @@ pub async fn extract_post_chapter_cancellable(
     }
 
     for resolved_title in extracted.resolved_plot_threads {
-        if let Some(found) = all_threads.iter().find(|t| t.title == resolved_title) {
+        let resolved_clean = strip_markdown_formatting(&resolved_title)
+            .trim()
+            .to_string();
+        if is_placeholder_text(&resolved_clean) {
+            continue;
+        }
+        if let Some(found) = all_threads
+            .iter()
+            .find(|t| t.title == resolved_clean || t.description == resolved_clean)
+        {
             ctx.db
                 .update_plot_thread_status(
                     found.id,
@@ -699,16 +922,65 @@ pub async fn generate_arc_summary_cancellable(
         .generate_structured_cancellable::<ArcSummaryOutput>(req, "ArcSummaryOutput", cancel)
         .await?;
 
+    let summary_text = strip_markdown_formatting(&arc_out.summary_text);
     ctx.db
         .upsert_arc_summary(&NewArcSummary {
             project_id,
             arc_index,
             start_chapter,
             end_chapter,
-            summary_text: arc_out.summary_text,
+            summary_text,
         })
         .await?;
 
+    Ok(())
+}
+
+fn fallback_chapter_summaries(draft_content: &str) -> (String, String) {
+    let cleaned = strip_markdown_prose(draft_content);
+    let detailed: String = cleaned.chars().take(500).collect();
+    let brief: String = cleaned.chars().take(180).collect();
+    (detailed, brief)
+}
+
+async fn save_fallback_arc_summary(
+    ctx: &PipelineContext<'_>,
+    project_id: i64,
+    end_chapter: i64,
+) -> CoreResult<()> {
+    let start_chapter = (end_chapter - 4).max(1);
+    let arc_index = ((end_chapter - 1) / 5) + 1;
+    let chapters: Vec<_> = ctx
+        .db
+        .list_chapters(project_id)
+        .await?
+        .into_iter()
+        .filter(|c| c.chapter_number >= start_chapter && c.chapter_number <= end_chapter)
+        .collect();
+    if chapters.is_empty() {
+        return Ok(());
+    }
+    let summary_text = chapters
+        .iter()
+        .map(|c| {
+            let body = if !c.summary_brief.trim().is_empty() {
+                c.summary_brief.trim().to_string()
+            } else {
+                c.draft_content.chars().take(120).collect()
+            };
+            format!("{}화({}): {}", c.chapter_number, c.title, body)
+        })
+        .collect::<Vec<_>>()
+        .join(" / ");
+    ctx.db
+        .upsert_arc_summary(&NewArcSummary {
+            project_id,
+            arc_index,
+            start_chapter,
+            end_chapter,
+            summary_text: strip_markdown_formatting(&summary_text),
+        })
+        .await?;
     Ok(())
 }
 
@@ -723,4 +995,219 @@ fn append_clean_continuation(prose: &mut String, stitched: &str) {
         prose.push(' ');
     }
     prose.push_str(stitched);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_chapter_extraction_tolerates_placeholder_strings_and_mixed_plot_threads() {
+        let _schema = schemars::schema_for!(PostChapterExtraction);
+
+        let raw = serde_json::json!({
+            "summary_detailed": "## 상세 요약\n**이안**이 단서를 찾았다.",
+            "summary_brief": "이안이 단서를 찾았다.",
+            "character_updates": [
+                "없음",
+                "~",
+                {
+                    "name": "이안",
+                    "location": "~",
+                    "condition": "양호",
+                    "inventory_added": null,
+                    "inventory_removed": [],
+                    "current_goal": "종탑 조사"
+                }
+            ],
+            "new_plot_threads": [
+                "~",
+                "붉은 열쇠: 봉인을 여는 단서",
+                { "title": "종탑의 비밀" }
+            ],
+            "resolved_plot_threads": [
+                "~",
+                { "title": "실종 사건" }
+            ]
+        })
+        .to_string();
+
+        let parsed: PostChapterExtraction = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.character_updates.len(), 1);
+        assert_eq!(parsed.character_updates[0].name, "이안");
+        assert_eq!(parsed.character_updates[0].location, None);
+        assert_eq!(
+            parsed.character_updates[0].condition.as_deref(),
+            Some("양호")
+        );
+        assert_eq!(parsed.new_plot_threads.len(), 2);
+        assert_eq!(parsed.new_plot_threads[0].title, "붉은 열쇠");
+        assert_eq!(parsed.new_plot_threads[0].description, "봉인을 여는 단서");
+        assert_eq!(parsed.new_plot_threads[1].title, "종탑의 비밀");
+        assert_eq!(parsed.new_plot_threads[1].description, "종탑의 비밀");
+        assert_eq!(parsed.resolved_plot_threads, vec!["실종 사건".to_string()]);
+    }
+
+    #[test]
+    fn post_chapter_extraction_converts_korean_sentence_plot_threads_cleanly() {
+        let sentence = "분노와 배신감으로 변하는 서희의 심리적 변화가 가져올 향후 행동 양식";
+        let md_sentence = "**서희의 변화**로 변하는 서희의 심리적 변화가 가져올 향후 행동 양식";
+
+        let raw = serde_json::json!({
+            "summary_detailed": "서희가 진실을 알게 된 뒤 감정이 급격히 냉각되었다.",
+            "summary_brief": "서희의 태도가 급변했다.",
+            "character_updates": [],
+            "new_plot_threads": [sentence, md_sentence],
+            "resolved_plot_threads": []
+        })
+        .to_string();
+
+        let parsed: PostChapterExtraction = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.new_plot_threads.len(), 2);
+
+        let first = &parsed.new_plot_threads[0];
+        assert_eq!(first.description, sentence);
+        assert!(first.title.ends_with('…'));
+        assert!(!first.title.contains("**"));
+        // Verify word-boundary truncation did not slice a word mid-syllable inside 32 chars.
+        let prefix = first.title.trim_end_matches('…');
+        assert!(sentence.starts_with(prefix));
+        assert!(sentence[prefix.len()..].starts_with(' '));
+
+        let second = &parsed.new_plot_threads[1];
+        assert_eq!(
+            second.description,
+            "서희의 변화로 변하는 서희의 심리적 변화가 가져올 향후 행동 양식"
+        );
+        assert!(!second.title.contains('*'));
+        assert!(!second.description.contains('*'));
+    }
+
+    #[tokio::test]
+    async fn extract_post_chapter_persists_string_valued_plot_threads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+        use tokio::sync::mpsc;
+
+        use crate::config::ProjectConfig;
+        use crate::db::models::NewChapter;
+        use crate::db::Database;
+        use crate::events::EventBus;
+        use crate::llm::{LlmProvider, LlmResponseMeta, ModelInfo, ProviderHealth, StreamChunk};
+        use crate::pipeline::synopsis::create_project_workspace;
+        use crate::prompt::PromptEngine;
+        use crate::storage::ProjectStorage;
+
+        struct MockExtractLlm {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl LlmProvider for MockExtractLlm {
+            async fn generate_stream(
+                &self,
+                _req: LlmRequest,
+                _tx: mpsc::Sender<StreamChunk>,
+                _cancel: CancellationToken,
+            ) -> CoreResult<LlmResponseMeta> {
+                unreachable!()
+            }
+
+            async fn generate_json_raw(
+                &self,
+                _req: LlmRequest,
+                _schema_name: &str,
+                _json_schema: serde_json::Value,
+            ) -> CoreResult<(String, LlmResponseMeta)> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let payload = serde_json::json!({
+                    "summary_detailed": "서희가 배신의 정황을 포착하고 냉혹하게 결심했다.",
+                    "summary_brief": "서희의 심리적 변화가 시작되었다.",
+                    "character_updates": [],
+                    "new_plot_threads": [
+                        "냉혹하게 변하는 서희의 심리적 변화가 가져올 향후 행동 양식"
+                    ],
+                    "resolved_plot_threads": []
+                })
+                .to_string();
+                Ok((
+                    payload,
+                    LlmResponseMeta {
+                        model: "mock-gemma".to_string(),
+                        finish_reason: "stop".to_string(),
+                        usage: None,
+                        elapsed_ms: 10,
+                        reasoning_text: String::new(),
+                    },
+                ))
+            }
+
+            async fn health_check(&self) -> CoreResult<ProviderHealth> {
+                unreachable!()
+            }
+
+            async fn list_models(&self) -> CoreResult<Vec<ModelInfo>> {
+                unreachable!()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = ProjectStorage::new(tmp.path());
+        let db = Database::connect_in_memory().await.unwrap();
+        let cfg = ProjectConfig::default_gemma4_31b("seohee-test", "서희의 서사");
+        let project = create_project_workspace(&db, &storage, &cfg, "서희의 복수", "한국어 소설")
+            .await
+            .unwrap();
+
+        let ch = db
+            .upsert_chapter(&NewChapter {
+                project_id: project.id,
+                chapter_number: 1,
+                title: "1화. 균열".to_string(),
+                treatment_text: "서희가 진실을 접한다.".to_string(),
+                treatment_hash: "hash-ep1".to_string(),
+                key_dialogues_json: "[]".to_string(),
+                target_chars: 3000,
+                status: ChapterStatus::Drafting,
+            })
+            .await
+            .unwrap();
+        db.save_chapter_draft(
+            ch.id,
+            "서희는 창밖의 빗소리를 들으며 조용히 주먹을 쥐었다.",
+            28,
+            "조용히 주먹을 쥐었다.",
+            ChapterStatus::DraftReview,
+        )
+        .await
+        .unwrap();
+
+        let provider = MockExtractLlm {
+            calls: AtomicUsize::new(0),
+        };
+        let prompts = PromptEngine::new();
+        let events = EventBus::new(16);
+        let ctx = PipelineContext {
+            db: &db,
+            storage: &storage,
+            provider: &provider,
+            prompts: &prompts,
+            events: &events,
+        };
+
+        extract_post_chapter_cancellable(&ctx, project.id, 1, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+
+        let threads = db.list_all_plot_threads(project.id).await.unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(
+            threads[0].description,
+            "냉혹하게 변하는 서희의 심리적 변화가 가져올 향후 행동 양식"
+        );
+        assert!(threads[0].title.ends_with('…'));
+    }
 }

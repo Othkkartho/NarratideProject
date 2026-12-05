@@ -84,8 +84,6 @@ enum AuditModeArg {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ExportFormatArg {
     Txt,
-    Md,
-    Both,
 }
 
 #[derive(Debug, Subcommand)]
@@ -241,11 +239,11 @@ enum Commands {
         api_key: Option<String>,
     },
 
-    /// Stage 6: Export complete novel manuscript into `06_export/`.
+    /// Stage 6: Export complete novel manuscript as plain text (`.txt`) into `06_export/`.
     Export {
         #[arg(long)]
         project_dir: PathBuf,
-        #[arg(long, value_enum, default_value = "both")]
+        #[arg(long, value_enum, default_value = "txt")]
         format: ExportFormatArg,
     },
 }
@@ -810,17 +808,6 @@ async fn run() -> anyhow::Result<()> {
                 ExportFormatArg::Txt => {
                     let p = export_project(&db, &storage, project.id, ExportFormat::Txt).await?;
                     println!("Exported: {}", p.display());
-                }
-                ExportFormatArg::Md => {
-                    let p =
-                        export_project(&db, &storage, project.id, ExportFormat::Markdown).await?;
-                    println!("Exported: {}", p.display());
-                }
-                ExportFormatArg::Both => {
-                    let txt = export_project(&db, &storage, project.id, ExportFormat::Txt).await?;
-                    let md =
-                        export_project(&db, &storage, project.id, ExportFormat::Markdown).await?;
-                    println!("Exported:\n- {}\n- {}", txt.display(), md.display());
                 }
             }
         }

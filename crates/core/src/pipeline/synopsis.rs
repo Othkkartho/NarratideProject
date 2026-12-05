@@ -3,8 +3,9 @@
 use std::path::Path;
 
 use schemars::JsonSchema;
+use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{validate_slug, ModelProfile, ProjectConfig, SamplingPreset};
@@ -18,7 +19,7 @@ use crate::events::PipelineEvent;
 use crate::genre::format_glossary_for_prompt;
 use crate::llm::watchdog::WatchdogConfig;
 use crate::llm::{stream_with_watchdog, ChatMessage, LlmProvider, LlmProviderExt, LlmRequest};
-use crate::pipeline::PipelineContext;
+use crate::pipeline::{parse_plot_thread_values, strip_markdown_formatting, PipelineContext};
 use crate::prompt::PromptEngine;
 use crate::storage::ProjectStorage;
 
@@ -235,6 +236,19 @@ pub async fn resolve_project_identity(
     Ok(GeneratedProjectIdentity { title, slug })
 }
 
+fn deserialize_extracted_plot_threads<'de, D>(
+    deserializer: D,
+) -> Result<Vec<ExtractedPlotThread>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(parse_plot_thread_values(val)
+        .into_iter()
+        .map(|(title, description)| ExtractedPlotThread { title, description })
+        .collect())
+}
+
 /// Structured synopsis entity payload extracted via `synopsis_extract.j2`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SynopsisExtraction {
@@ -243,7 +257,7 @@ pub struct SynopsisExtraction {
     pub style_guide: String,
     pub worldbuilding: String,
     pub characters: Vec<ExtractedCharacter>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_extracted_plot_threads")]
     pub initial_plot_threads: Vec<ExtractedPlotThread>,
 }
 
@@ -414,8 +428,9 @@ pub async fn generate_synopsis(
         })
         .await;
 
-    // Persist the raw synopsis text immediately so it is never lost.
-    let _ = ctx.storage.write_synopsis(&out.prose, None)?;
+    // Persist plain-text synopsis immediately so it is never lost.
+    let clean_synopsis = strip_markdown_formatting(&out.prose);
+    let _ = ctx.storage.write_synopsis(&clean_synopsis, None)?;
 
     if out.repetition_aborted {
         ctx.events.emit(PipelineEvent::RepetitionWarning {
@@ -429,7 +444,7 @@ pub async fn generate_synopsis(
         });
     }
 
-    if out.prose.trim().is_empty() {
+    if clean_synopsis.trim().is_empty() {
         return Err(CoreError::LlmStream(
             "synopsis generation produced empty prose".to_string(),
         ));
@@ -437,7 +452,7 @@ pub async fn generate_synopsis(
 
     // Parse and persist metadata deterministically without a secondary LLM JSON call,
     // preventing Stage 2 infinite JSON loops on local quantized models.
-    let updated = persist_synopsis_text(ctx.db, ctx.storage, &project, &out.prose).await?;
+    let updated = persist_synopsis_text(ctx.db, ctx.storage, &project, &clean_synopsis).await?;
     ctx.db
         .update_project_stage(project.id, ProjectStage::SynopsisReview)
         .await?;
@@ -493,13 +508,14 @@ async fn persist_synopsis_text(
     project: &Project,
     synopsis_text: &str,
 ) -> CoreResult<Project> {
-    let mut extracted = parse_synopsis_markdown(synopsis_text);
+    let plain_synopsis = strip_markdown_formatting(synopsis_text);
+    let mut extracted = parse_synopsis_markdown(&plain_synopsis);
     if !project.genre.trim().is_empty() {
         extracted.genre = project.genre.clone();
     }
 
     let structured_json = serde_json::to_string_pretty(&extracted)?;
-    let synopsis_hash = storage.write_synopsis(synopsis_text, Some(&structured_json))?;
+    let synopsis_hash = storage.write_synopsis(&plain_synopsis, Some(&structured_json))?;
 
     let updated_project = db
         .update_project_synopsis(
@@ -509,7 +525,7 @@ async fn persist_synopsis_text(
                 pov: extracted.pov,
                 style_guide: extracted.style_guide,
                 worldbuilding: extracted.worldbuilding,
-                synopsis_text: synopsis_text.to_string(),
+                synopsis_text: plain_synopsis,
                 synopsis_hash,
             },
         )
@@ -1032,5 +1048,24 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(saved.genre, "무협지");
+    }
+
+    #[test]
+    fn synopsis_extraction_tolerates_korean_sentence_plot_threads() {
+        let sentence = "냉혹하게 변하는 서희의 심리적 변화가 가져올 향후 행동 양식";
+        let raw = serde_json::json!({
+            "genre": "현대 로맨스",
+            "pov": "3인칭 제한",
+            "style_guide": "건조한 심리 묘사",
+            "worldbuilding": "서울 도심 대기업",
+            "characters": [],
+            "initial_plot_threads": [sentence, "~"]
+        })
+        .to_string();
+
+        let parsed: SynopsisExtraction = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.initial_plot_threads.len(), 1);
+        assert_eq!(parsed.initial_plot_threads[0].description, sentence);
+        assert!(parsed.initial_plot_threads[0].title.ends_with('…'));
     }
 }

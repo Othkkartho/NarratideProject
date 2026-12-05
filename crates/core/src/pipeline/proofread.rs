@@ -19,7 +19,8 @@ use crate::genre::format_glossary_for_prompt;
 use crate::llm::{ChatMessage, LlmProviderExt, LlmRequest};
 use crate::memory::budget::TokenEstimator;
 use crate::pipeline::{
-    compute_char_retention_ratio, scan_foreign_scripts, scan_meta_artifacts, PipelineContext,
+    compute_char_retention_ratio, deserialize_null_vec, scan_foreign_scripts, scan_meta_artifacts,
+    strip_markdown_prose, PipelineContext,
 };
 
 /// Guardrail thresholds governing Stage 5B surgical proofreading.
@@ -46,7 +47,7 @@ impl Default for ProofreadConfig {
 /// Structured patch list returned by `proofread_patch.j2`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ProofreadPatchList {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     pub patches: Vec<ProposedPatch>,
 }
 
@@ -328,7 +329,7 @@ pub async fn proofread_chapter_cancellable(
         }
     }
 
-    let revised_content = working_paragraphs.join("\n\n");
+    let revised_content = strip_markdown_prose(&working_paragraphs.join("\n\n"));
     let revised_chars = TokenEstimator::count_chars(&revised_content) as i64;
     let overall_retention = compute_char_retention_ratio(&chapter.draft_content, &revised_content);
     let remaining_foreign = scan_foreign_scripts(&revised_content, &cfg.foreign_whitelist);

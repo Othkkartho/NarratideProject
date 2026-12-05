@@ -432,18 +432,17 @@ async fn full_five_stage_pipeline_e2e() {
     let ep2_patches = db.list_revision_patches(drafted[1].id).await.unwrap();
     assert_eq!(ep2_patches[0].status, PatchStatus::RejectedGuardrail);
 
-    // Stage 6: Export to TXT and Markdown
+    // Stage 6: Export to plain text (.txt)
     let txt_path = export_project(&db, &storage, project.id, ExportFormat::Txt)
         .await
         .unwrap();
-    let md_path = export_project(&db, &storage, project.id, ExportFormat::Markdown)
-        .await
-        .unwrap();
     assert!(txt_path.is_file());
-    assert!(md_path.is_file());
-    let md_body = std::fs::read_to_string(&md_path).unwrap();
-    assert!(md_body.contains("# 설원의 연대기"));
-    assert!(md_body.contains("6화. 설원의 단서"));
+    let txt_body = std::fs::read_to_string(&txt_path).unwrap();
+    assert!(txt_body.contains("설원의 연대기"));
+    assert!(txt_body.contains("6화. 설원의 단서"));
+    assert!(!txt_body.contains("# 설원의 연대기"));
+    assert!(!txt_body.contains("## "));
+    assert!(!txt_body.contains("**"));
 }
 
 #[tokio::test]
@@ -629,7 +628,8 @@ async fn full_auto_with_auto_title_slug_e2e() {
     assert_eq!(auto_res.slug, "white-night-gate");
     assert_eq!(auto_res.chapters_drafted, 3);
     assert_eq!(auto_res.chapters_proofread, 3);
-    assert_eq!(auto_res.exported_paths.len(), 2);
+    assert_eq!(auto_res.exported_paths.len(), 1);
+    assert!(auto_res.exported_paths[0].ends_with(".txt"));
 
     let done_proj = db.get_project(project.id).await.unwrap();
     assert_eq!(done_proj.current_stage, ProjectStage::Completed);

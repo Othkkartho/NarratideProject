@@ -20,7 +20,6 @@ pub struct FullAutoConfig {
     pub overlap_options: OverlapAuditOptions,
     pub proofread_config: ProofreadConfig,
     pub export_txt: bool,
-    pub export_md: bool,
 }
 
 impl Default for FullAutoConfig {
@@ -29,7 +28,6 @@ impl Default for FullAutoConfig {
             overlap_options: OverlapAuditOptions::default(),
             proofread_config: ProofreadConfig::default(),
             export_txt: true,
-            export_md: true,
         }
     }
 }
@@ -135,10 +133,6 @@ pub async fn run_full_auto_pipeline(
     let mut exported_paths = Vec::new();
     if cfg.export_txt {
         let path = export_project(ctx.db, ctx.storage, project_id, ExportFormat::Txt).await?;
-        exported_paths.push(path.display().to_string());
-    }
-    if cfg.export_md {
-        let path = export_project(ctx.db, ctx.storage, project_id, ExportFormat::Markdown).await?;
         exported_paths.push(path.display().to_string());
     }
 

@@ -296,8 +296,13 @@ impl<P: LlmProvider + ?Sized> LlmProviderExt for P {
                             ));
                         } else {
                             working_req.messages.push(ChatMessage::assistant(raw_text));
+                            let struct_hint = if last_error.contains("expected struct") {
+                                "\n주의: 객체(struct)가 필요한 배열 필드에 일반 문자열을 직접 넣지 말고, 스키마에 정의된 키를 가진 JSON 객체({ ... })로 감싸서 출력하세요."
+                            } else {
+                                ""
+                            };
                             working_req.messages.push(ChatMessage::user(format!(
-                                "이전 응답이 JSON 스키마 파싱에 실패했습니다.\n오류: {last_error}\n마크다운 코드 펜스나 설명 없이 오직 유효한 JSON 객체만 다시 출력하세요."
+                                "이전 응답이 JSON 스키마 파싱에 실패했습니다.\n오류: {last_error}{struct_hint}\n마크다운 코드 펜스나 설명 없이 오직 유효한 JSON 객체만 다시 출력하세요."
                             )));
                         }
                     }
