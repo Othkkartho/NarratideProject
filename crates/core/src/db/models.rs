@@ -154,6 +154,7 @@ pub struct Project {
 pub struct NewProject {
     pub slug: String,
     pub title: String,
+    pub genre: String,
     pub topic_prompt: String,
     pub system_prompt: String,
     pub target_chapters: i64,

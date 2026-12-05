@@ -21,17 +21,18 @@ impl Database {
         let row = sqlx::query_as::<_, Project>(
             r#"
             INSERT INTO projects (
-                slug, title, topic_prompt, system_prompt,
+                slug, title, genre, topic_prompt, system_prompt,
                 target_chapters, chapter_min_chars, chapter_max_chars,
                 llm_provider, llm_base_url, llm_model,
                 model_profile_json, context_limit
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             RETURNING *
             "#,
         )
         .bind(&input.slug)
         .bind(&input.title)
+        .bind(&input.genre)
         .bind(&input.topic_prompt)
         .bind(&input.system_prompt)
         .bind(input.target_chapters)
@@ -932,6 +933,7 @@ mod tests {
         db.create_project(&NewProject {
             slug: "chronicles-01".to_string(),
             title: "연대기 테스트".to_string(),
+            genre: String::new(),
             topic_prompt: "북부 변경의 기사 이야기".to_string(),
             system_prompt: "한국어 판타지 소설 작가".to_string(),
             target_chapters: 50,
@@ -984,6 +986,7 @@ mod tests {
             .create_project(&NewProject {
                 slug: "too-long".to_string(),
                 title: "실패".to_string(),
+                genre: String::new(),
                 topic_prompt: "주제".to_string(),
                 system_prompt: "시스템".to_string(),
                 target_chapters: 20,

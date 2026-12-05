@@ -1,6 +1,8 @@
 [고정 작가 시스템 규칙]
 {{ system_prompt }}
-
+{% if genre %}
+[장르] {{ genre }}
+{% endif %}
 [현재 집필 중인 장면: {{ chapter_number }}편 시퀀스 {{ beat_order }}]
 시퀀스 목표: {{ current_beat_instruction }}
 {% if next_beat_preview %}

@@ -250,6 +250,10 @@ impl ModelProfile {
 pub struct ProjectConfig {
     pub slug: String,
     pub title: String,
+    #[serde(default)]
+    pub genre_id: String,
+    #[serde(default)]
+    pub genre: String,
     pub target_chapters: u32,
     pub chapter_min_chars: u32,
     pub chapter_max_chars: u32,
@@ -266,6 +270,8 @@ impl ProjectConfig {
         Self {
             slug: slug.into(),
             title: title.into(),
+            genre_id: String::new(),
+            genre: String::new(),
             target_chapters: RECOMMENDED_CHAPTERS,
             chapter_min_chars: DEFAULT_CHAPTER_MIN_CHARS,
             chapter_max_chars: DEFAULT_CHAPTER_MAX_CHARS,

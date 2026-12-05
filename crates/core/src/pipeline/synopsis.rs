@@ -15,6 +15,7 @@ use crate::db::models::{
 use crate::db::Database;
 use crate::error::{CoreError, CoreResult};
 use crate::events::PipelineEvent;
+use crate::genre::format_glossary_for_prompt;
 use crate::llm::watchdog::WatchdogConfig;
 use crate::llm::{stream_with_watchdog, ChatMessage, LlmProvider, LlmProviderExt, LlmRequest};
 use crate::pipeline::PipelineContext;
@@ -277,6 +278,19 @@ pub async fn create_project_workspace(
     topic_prompt: &str,
     system_prompt: &str,
 ) -> CoreResult<Project> {
+    create_project_workspace_with_glossary(db, storage, config, topic_prompt, system_prompt, None)
+        .await
+}
+
+/// Stage 1 variant that also writes `00_prompts/glossary.txt` when `glossary_text` is provided.
+pub async fn create_project_workspace_with_glossary(
+    db: &Database,
+    storage: &ProjectStorage,
+    config: &ProjectConfig,
+    topic_prompt: &str,
+    system_prompt: &str,
+    glossary_text: Option<&str>,
+) -> CoreResult<Project> {
     config.validate()?;
     if topic_prompt.trim().is_empty() {
         return Err(CoreError::Validation(
@@ -292,11 +306,15 @@ pub async fn create_project_workspace(
     storage.init_layout()?;
     storage.write_project_toml(config)?;
     storage.write_prompts(topic_prompt, system_prompt)?;
+    if let Some(glossary) = glossary_text.filter(|g| !g.trim().is_empty()) {
+        storage.write_glossary(glossary)?;
+    }
 
     let profile_json = serde_json::to_string(&config.model_profile)?;
     db.create_project(&NewProject {
         slug: config.slug.clone(),
         title: config.title.clone(),
+        genre: config.genre.clone(),
         topic_prompt: topic_prompt.to_string(),
         system_prompt: system_prompt.to_string(),
         target_chapters: i64::from(config.target_chapters),
@@ -330,15 +348,19 @@ pub async fn generate_synopsis(
         message: format!("시놉시스 생성 시작: {}", project.title),
     });
 
+    let raw_glossary = ctx.storage.read_glossary();
+    let glossary_terms = format_glossary_for_prompt(&raw_glossary, 60);
     let prompt = ctx.prompts.render(
         "synopsis.j2",
         json!({
             "system_prompt": project.system_prompt,
             "title": project.title,
+            "genre": project.genre,
             "target_chapters": project.target_chapters,
             "chapter_min_chars": project.chapter_min_chars,
             "chapter_max_chars": project.chapter_max_chars,
             "topic_prompt": project.topic_prompt,
+            "glossary_terms": glossary_terms,
         }),
     )?;
 
@@ -471,7 +493,10 @@ async fn persist_synopsis_text(
     project: &Project,
     synopsis_text: &str,
 ) -> CoreResult<Project> {
-    let extracted = parse_synopsis_markdown(synopsis_text);
+    let mut extracted = parse_synopsis_markdown(synopsis_text);
+    if !project.genre.trim().is_empty() {
+        extracted.genre = project.genre.clone();
+    }
 
     let structured_json = serde_json::to_string_pretty(&extracted)?;
     let synopsis_hash = storage.write_synopsis(synopsis_text, Some(&structured_json))?;
@@ -973,5 +998,39 @@ mod tests {
         assert_eq!(generated.title, "백야의 종탑");
         assert_eq!(generated.slug, "white-tower-night");
         assert_eq!(mock.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn save_synopsis_direct_preserves_explicit_stage1_genre() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = ProjectStorage::new(tmp.path());
+        let db = Database::connect_in_memory().await.unwrap();
+
+        let mut cfg = ProjectConfig::default_gemma4_31b("wuxia-01", "강호야행");
+        cfg.genre_id = "wuxia".to_string();
+        cfg.genre = "무협지".to_string();
+
+        let created = create_project_workspace_with_glossary(
+            &db,
+            &storage,
+            &cfg,
+            "몰락 문파 제자의 복수",
+            "무협 작가",
+            Some("내공: 단전의 기운"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.genre, "무협지");
+        assert!(storage.read_glossary().contains("내공"));
+
+        let saved = save_synopsis_direct(
+            &db,
+            &storage,
+            created.id,
+            "1. 배경 설정: 중원 강호.\n2. 인물 설정: 진무.\n4. 시점(POV): 3인칭.\n5. 문체 가이드: 묵직함.",
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.genre, "무협지");
     }
 }

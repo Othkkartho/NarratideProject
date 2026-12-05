@@ -119,6 +119,19 @@ impl ProjectStorage {
         Ok(())
     }
 
+    /// Writes `00_prompts/glossary.txt` for genre-specific terminology consistency.
+    pub fn write_glossary(&self, content: &str) -> CoreResult<PathBuf> {
+        let path = self.root_dir.join("00_prompts/glossary.txt");
+        Self::atomic_write_text(&path, content)?;
+        Ok(path)
+    }
+
+    /// Reads `00_prompts/glossary.txt` if present, returning an empty string otherwise.
+    pub fn read_glossary(&self) -> String {
+        let path = self.root_dir.join("00_prompts/glossary.txt");
+        fs::read_to_string(path).unwrap_or_default()
+    }
+
     /// Writes `01_synopsis/synopsis.txt` and optional structured JSON, returning the synopsis SHA-256 hash.
     pub fn write_synopsis(
         &self,

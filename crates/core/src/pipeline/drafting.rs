@@ -13,6 +13,7 @@ use crate::db::models::{
 };
 use crate::error::{CoreError, CoreResult};
 use crate::events::PipelineEvent;
+use crate::genre::format_glossary_for_prompt;
 use crate::llm::watchdog::WatchdogConfig;
 use crate::llm::{stream_with_watchdog, ChatMessage, LlmProviderExt, LlmRequest};
 use crate::memory::budget::TokenEstimator;
@@ -116,11 +117,13 @@ pub async fn draft_chapter(
         }
 
         project = ctx.db.get_project(project_id).await?;
+        let raw_glossary = ctx.storage.read_glossary();
+        let glossary_terms = format_glossary_for_prompt(&raw_glossary, 50);
         let prev_tail = completed_texts.last().map(String::as_str).unwrap_or("");
         let next_preview = beats.get(idx + 1).map(|b| b.instruction.clone());
 
         ctx.db.mark_beat_generating(beat.id).await?;
-        let assembled = MemoryBuilder::assemble_for_beat(
+        let assembled = MemoryBuilder::assemble_for_beat_with_glossary(
             ctx.db,
             &project,
             &profile,
@@ -129,6 +132,7 @@ pub async fn draft_chapter(
             total_beats,
             prev_tail,
             next_preview.clone(),
+            &glossary_terms,
         )
         .await?;
 
@@ -257,6 +261,7 @@ pub async fn draft_chapter(
                     "beat_continue.j2",
                     json!({
                         "system_prompt": project.system_prompt,
+                        "genre": project.genre,
                         "chapter_number": chapter_number,
                         "beat_order": beat.beat_order,
                         "current_beat_instruction": beat.instruction,
@@ -322,6 +327,7 @@ pub async fn draft_chapter(
                     "beat_continue.j2",
                     json!({
                         "system_prompt": project.system_prompt,
+                        "genre": project.genre,
                         "chapter_number": chapter_number,
                         "beat_order": beat.beat_order,
                         "current_beat_instruction": beat.instruction,
@@ -663,6 +669,7 @@ pub async fn generate_arc_summary_cancellable(
     let prompt = ctx.prompts.render(
         "arc_summary.j2",
         json!({
+            "genre": project.genre,
             "start_chapter": start_chapter,
             "end_chapter": end_chapter,
             "arc_index": arc_index,

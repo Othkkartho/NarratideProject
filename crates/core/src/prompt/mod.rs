@@ -321,4 +321,59 @@ mod tests {
             .unwrap();
         assert_eq!(out, "커스텀 템플릿: 테스트");
     }
+
+    #[test]
+    fn renders_custom_genre_and_glossary_terms() {
+        let engine = PromptEngine::new();
+        let syn = engine
+            .render(
+                "synopsis.j2",
+                json!({
+                    "system_prompt": "무협 규칙",
+                    "title": "검풍록",
+                    "genre": "무협지",
+                    "target_chapters": 30,
+                    "chapter_min_chars": 2500,
+                    "chapter_max_chars": 5500,
+                    "topic_prompt": "천마신교와의 대결",
+                    "glossary_terms": "- 내공: 단전의 기운\n- 경공: 보법"
+                }),
+            )
+            .unwrap();
+        assert!(syn.contains("무협지"));
+        assert!(syn.contains("- 내공: 단전의 기운"));
+
+        let draft = engine
+            .render(
+                "beat_draft.j2",
+                json!({
+                    "system_prompt": "규칙",
+                    "genre": "무협지",
+                    "glossary_terms": "- 진기: 경맥의 기운",
+                    "pov": "3인칭",
+                    "style_guide": "묵직한 호흡",
+                    "worldbuilding": "중원",
+                    "characters": [],
+                    "arc_summaries": [],
+                    "recent_brief_summaries": [],
+                    "prev_chapter_detailed": null,
+                    "prev_chapter_ending_tail": "",
+                    "active_plot_threads": [],
+                    "chapter_number": 1,
+                    "chapter_title": "1화",
+                    "current_treatment": "비무",
+                    "key_dialogues": [],
+                    "beat_order": 1,
+                    "total_beats": 3,
+                    "rolling_tail": "",
+                    "beat_target_chars": 1000,
+                    "current_beat_instruction": "초식 전개",
+                    "next_beat_preview": null,
+                    "anti_repetition_hint": null
+                }),
+            )
+            .unwrap();
+        assert!(draft.contains("[무협지 집필 절대 원칙]"));
+        assert!(draft.contains("- 진기: 경맥의 기운"));
+    }
 }

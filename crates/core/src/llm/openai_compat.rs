@@ -57,6 +57,52 @@ impl OpenAiCompatProvider {
         }
     }
 
+    /// Strips trailing `/v1` when probing native endpoints like LM Studio `/api/v0/models`
+    /// or llama.cpp `/props`.
+    fn server_origin(&self) -> &str {
+        self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url)
+    }
+
+    async fn fetch_lmstudio_native_context(&self, model: &str) -> Option<u32> {
+        let url = format!("{}/api/v0/models", self.server_origin());
+        let resp = self
+            .apply_auth(self.client.get(&url))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let parsed: ModelsListResponse = resp.json().await.ok()?;
+        let needle = model.trim();
+        let entry = parsed.data.iter().find(|m| m.id == needle).or_else(|| {
+            parsed
+                .data
+                .iter()
+                .find(|m| m.id.eq_ignore_ascii_case(needle))
+        })?;
+        entry.effective_context_length()
+    }
+
+    async fn fetch_llamacpp_props_context(&self) -> Option<u32> {
+        let url = format!("{}/props", self.server_origin());
+        let resp = self
+            .apply_auth(self.client.get(&url))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let parsed: LlamaCppPropsResponse = resp.json().await.ok()?;
+        parsed
+            .default_generation_settings
+            .and_then(|s| s.n_ctx)
+            .filter(|&n| n > 0)
+    }
+
     async fn consume_sse_response(
         resp: reqwest::Response,
         default_model: String,
@@ -300,7 +346,36 @@ struct ModelsListResponse {
 struct ModelEntry {
     id: String,
     owned_by: Option<String>,
+    loaded_context_length: Option<u32>,
     context_length: Option<u32>,
+    max_model_len: Option<u32>,
+    max_context_length: Option<u32>,
+    n_ctx: Option<u32>,
+}
+
+impl ModelEntry {
+    fn effective_context_length(&self) -> Option<u32> {
+        [
+            self.loaded_context_length,
+            self.context_length,
+            self.max_model_len,
+            self.max_context_length,
+            self.n_ctx,
+        ]
+        .into_iter()
+        .flatten()
+        .find(|&n| n > 0)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LlamaCppPropsResponse {
+    default_generation_settings: Option<LlamaCppGenSettings>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlamaCppGenSettings {
+    n_ctx: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -577,6 +652,7 @@ impl LlmProvider for OpenAiCompatProvider {
             base_url: self.base_url.clone(),
             detail: format!("connected ({} models)", ids.len()),
             available_models: ids,
+            models,
         })
     }
 
@@ -596,12 +672,37 @@ impl LlmProvider for OpenAiCompatProvider {
         Ok(parsed
             .data
             .into_iter()
-            .map(|m| ModelInfo {
-                id: m.id,
-                owned_by: m.owned_by,
-                context_length: m.context_length,
+            .map(|m| {
+                let context_length = m.effective_context_length();
+                ModelInfo {
+                    id: m.id,
+                    owned_by: m.owned_by,
+                    context_length,
+                }
             })
             .collect())
+    }
+
+    async fn resolve_model_context_length(&self, model: &str) -> CoreResult<Option<u32>> {
+        // 1. Prefer LM Studio native `/api/v0/models` (`loaded_context_length`).
+        if let Some(ctx) = self.fetch_lmstudio_native_context(model).await {
+            return Ok(Some(ctx));
+        }
+
+        // 2. Fallback to standard `/v1/models` metadata (`context_length` / `max_model_len`).
+        let models = self.list_models().await?;
+        let needle = model.trim();
+        let matched = models
+            .iter()
+            .find(|m| m.id == needle)
+            .or_else(|| models.iter().find(|m| m.id.eq_ignore_ascii_case(needle)))
+            .and_then(|m| m.context_length);
+        if matched.is_some() {
+            return Ok(matched);
+        }
+
+        // 3. Fallback to llama.cpp `/props` (`default_generation_settings.n_ctx`).
+        Ok(self.fetch_llamacpp_props_context().await)
     }
 }
 
@@ -934,6 +1035,103 @@ mod tests {
                 .matches("그 순간 복도 저편에서 묵직한 발소리가 또다시 울려 퍼졌다.")
                 .count(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn resolves_context_length_from_lmstudio_native_v1_models_and_props() {
+        // Case 1: LM Studio /api/v0/models returns loaded_context_length
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (req_line, _) = read_http_request(&mut sock).await;
+            assert!(req_line.starts_with("GET /api/v0/models"));
+            let body = r#"{"data":[{"id":"gemma-4-31b","loaded_context_length":28672,"max_context_length":131072}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let p1 = OpenAiCompatProvider::new(format!("http://{addr}/v1"), None).unwrap();
+        assert_eq!(
+            p1.resolve_model_context_length("gemma-4-31b")
+                .await
+                .unwrap(),
+            Some(28_672)
+        );
+
+        // Case 2: /api/v0/models 404 -> falls back to /v1/models (max_model_len)
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s1, _) = listener2.accept().await.unwrap();
+            let (req1, _) = read_http_request(&mut s1).await;
+            assert!(req1.starts_with("GET /api/v0/models"));
+            s1.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+            let (mut s2, _) = listener2.accept().await.unwrap();
+            let (req2, _) = read_http_request(&mut s2).await;
+            assert!(req2.starts_with("GET /v1/models"));
+            let body = r#"{"data":[{"id":"vllm-model","max_model_len":32768}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s2.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let p2 = OpenAiCompatProvider::new(format!("http://{addr2}/v1"), None).unwrap();
+        assert_eq!(
+            p2.resolve_model_context_length("vllm-model").await.unwrap(),
+            Some(32_768)
+        );
+
+        // Case 3: /api/v0/models 404 + /v1/models without ctx -> falls back to llama.cpp /props
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s1, _) = listener3.accept().await.unwrap();
+            let _ = read_http_request(&mut s1).await;
+            s1.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+            let (mut s2, _) = listener3.accept().await.unwrap();
+            let _ = read_http_request(&mut s2).await;
+            let body2 = r#"{"data":[{"id":"llama-model"}]}"#;
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body2.len(),
+                body2
+            );
+            s2.write_all(resp2.as_bytes()).await.unwrap();
+
+            let (mut s3, _) = listener3.accept().await.unwrap();
+            let (req3, _) = read_http_request(&mut s3).await;
+            assert!(req3.starts_with("GET /props"));
+            let body3 = r#"{"default_generation_settings":{"n_ctx":16384}}"#;
+            let resp3 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body3.len(),
+                body3
+            );
+            s3.write_all(resp3.as_bytes()).await.unwrap();
+        });
+        let p3 = OpenAiCompatProvider::new(format!("http://{addr3}/v1"), None).unwrap();
+        assert_eq!(
+            p3.resolve_model_context_length("llama-model")
+                .await
+                .unwrap(),
+            Some(16_384)
         );
     }
 }
