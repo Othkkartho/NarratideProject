@@ -15,6 +15,7 @@ use crate::db::models::{
 };
 use crate::error::{CoreError, CoreResult};
 use crate::events::PipelineEvent;
+use crate::genre::format_glossary_for_prompt;
 use crate::llm::{ChatMessage, LlmProviderExt, LlmRequest};
 use crate::memory::budget::TokenEstimator;
 use crate::pipeline::{
@@ -133,6 +134,9 @@ pub async fn proofread_chapter_cancellable(
     let mut applied_count = 0_usize;
     let mut rejected_count = 0_usize;
 
+    let raw_glossary = ctx.storage.read_glossary();
+    let glossary_terms = format_glossary_for_prompt(&raw_glossary, 50);
+
     for chunk_range in chunks {
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled(format!(
@@ -162,6 +166,7 @@ pub async fn proofread_chapter_cancellable(
             json!({
                 "pov": project.pov,
                 "style_guide": project.style_guide,
+                "glossary_terms": glossary_terms,
                 "context_before": context_before,
                 "chapter_number": chapter_number,
                 "paragraphs": para_payload,

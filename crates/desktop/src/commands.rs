@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use narratide_core::config::{
     LlmProviderKind, ModelProfile, ProjectConfig, DEFAULT_CHAPTER_MAX_CHARS,
@@ -13,7 +14,13 @@ use narratide_core::db::models::{
 use narratide_core::db::Database;
 use narratide_core::events::{EventBus, PipelineEvent};
 use narratide_core::export::{export_project, ExportFormat};
-use narratide_core::llm::{create_provider, LlmProvider, ProviderHealth};
+use narratide_core::genre::{parse_glossary_entries, GenreCatalog, GenreProfile};
+use narratide_core::llm::retry::RetryPolicy;
+use narratide_core::llm::{
+    create_provider_with_retry, resolve_effective_context_limit, ContextLimitSource, LlmProvider,
+    ProviderHealth, ResolvedContextLimit,
+};
+use narratide_core::logging::{default_log_dir, inspect_error_logs, log_error, ErrorLogSummary};
 use narratide_core::memory::budget::TokenEstimator;
 use narratide_core::pipeline::auto::{run_full_auto_pipeline, FullAutoConfig, FullAutoResult};
 use narratide_core::pipeline::drafting::{draft_all_remaining, draft_chapter};
@@ -22,12 +29,17 @@ use narratide_core::pipeline::proofread::{
     proofread_all_chapters_cancellable, proofread_chapter_cancellable, ProofreadConfig,
 };
 use narratide_core::pipeline::synopsis::{
-    create_project_workspace, generate_synopsis, resolve_project_identity, save_synopsis_direct,
+    create_project_workspace_with_glossary, generate_synopsis, resolve_project_identity,
+    save_synopsis_direct,
 };
 use narratide_core::pipeline::treatment::{generate_treatments_cancellable, import_treatment_yaml};
 use narratide_core::pipeline::PipelineContext;
 use narratide_core::prompt::PromptEngine;
+use narratide_core::settings::{default_config_dir, AppSettings};
 use narratide_core::storage::ProjectStorage;
+use narratide_core::updater::{
+    check_for_update, download_and_apply_update, UpdateCheckResult, UpdateInstallResult,
+};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -36,6 +48,7 @@ use crate::state::AppState;
 /// Default bounds and profile metadata exposed to the UI.
 #[derive(Debug, Clone, Serialize)]
 pub struct AppDefaultsDto {
+    pub app_version: String,
     pub default_min_chars: u32,
     pub default_max_chars: u32,
     pub max_chapter_chars: u32,
@@ -50,6 +63,7 @@ pub struct WorkspaceProjectItem {
     pub project_dir: String,
     pub slug: String,
     pub title: String,
+    pub genre: String,
     pub target_chapters: i64,
     pub current_stage: String,
     pub llm_model: String,
@@ -61,6 +75,12 @@ pub struct CreateProjectInput {
     pub workspace_dir: String,
     pub slug: String,
     pub title: String,
+    #[serde(default)]
+    pub genre_id: String,
+    #[serde(default)]
+    pub genre_name: String,
+    #[serde(default)]
+    pub glossary_text: Option<String>,
     pub topic_prompt: String,
     pub system_prompt: String,
     pub target_chapters: u32,
@@ -79,8 +99,20 @@ pub struct CreatedProjectDto {
     pub project_dir: String,
     pub slug: String,
     pub title: String,
+    pub genre: String,
+    pub context_limit: u32,
+    pub context_limit_source: String,
     pub auto_generated_title: bool,
     pub auto_generated_slug: bool,
+}
+
+/// Genre glossary file payload returned to and saved from the Desktop UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GenreGlossaryDto {
+    pub id: String,
+    pub file_path: String,
+    pub content: String,
+    pub entry_count: usize,
 }
 
 /// Complete project snapshot used to populate all desktop views.
@@ -117,9 +149,27 @@ pub struct ChapterDiffView {
     pub diff_log_text: String,
 }
 
+fn map_cmd_err<E: std::fmt::Display>(cmd: &str, err: E) -> String {
+    let msg = err.to_string();
+    log_error(&format!("desktop:{cmd}"), &msg);
+    msg
+}
+
+fn make_provider_from_settings(
+    kind: LlmProviderKind,
+    base_url: &str,
+    api_key: Option<String>,
+) -> Result<Arc<dyn LlmProvider>, String> {
+    let settings = AppSettings::load_default();
+    let policy = RetryPolicy::new(settings.ai_retry_count, settings.ai_retry_backoff_ms);
+    create_provider_with_retry(kind, base_url, api_key, policy)
+        .map_err(|e| map_cmd_err("create_provider", e))
+}
+
 #[tauri::command]
 pub fn get_app_defaults() -> AppDefaultsDto {
     AppDefaultsDto {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
         default_min_chars: DEFAULT_CHAPTER_MIN_CHARS,
         default_max_chars: DEFAULT_CHAPTER_MAX_CHARS,
         max_chapter_chars: MAX_CHAPTER_CHARS,
@@ -134,13 +184,96 @@ pub fn get_app_defaults() -> AppDefaultsDto {
 }
 
 #[tauri::command]
+pub fn get_app_settings() -> Result<AppSettings, String> {
+    get_app_settings_inner(&default_config_dir()).map_err(|e| map_cmd_err("get_app_settings", e))
+}
+
+#[tauri::command]
+pub fn save_app_settings(settings: AppSettings) -> Result<AppSettings, String> {
+    save_app_settings_inner(&default_config_dir(), settings)
+        .map_err(|e| map_cmd_err("save_app_settings", e))
+}
+
+#[tauri::command]
+pub fn list_error_logs() -> ErrorLogSummary {
+    inspect_error_logs(&default_log_dir(), 80)
+}
+
+#[tauri::command]
+pub async fn check_app_update(github_repo: Option<String>) -> Result<UpdateCheckResult, String> {
+    let repo = github_repo
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| AppSettings::load_default().github_repo);
+    check_for_update(&repo)
+        .await
+        .map_err(|e| map_cmd_err("check_app_update", e))
+}
+
+#[tauri::command]
+pub async fn apply_app_update(check: UpdateCheckResult) -> Result<UpdateInstallResult, String> {
+    download_and_apply_update(&check)
+        .await
+        .map_err(|e| map_cmd_err("apply_app_update", e))
+}
+
+#[tauri::command]
+pub fn list_genres() -> Result<Vec<GenreProfile>, String> {
+    list_genres_inner(&default_config_dir()).map_err(|e| map_cmd_err("list_genres", e))
+}
+
+#[tauri::command]
+pub fn save_genre(profile: GenreProfile) -> Result<GenreProfile, String> {
+    save_genre_inner(&default_config_dir(), profile).map_err(|e| map_cmd_err("save_genre", e))
+}
+
+#[tauri::command]
+pub fn delete_genre(id: String) -> Result<Vec<GenreProfile>, String> {
+    delete_genre_inner(&default_config_dir(), &id).map_err(|e| map_cmd_err("delete_genre", e))
+}
+
+#[tauri::command]
+pub fn reset_builtin_genre(id: String) -> Result<GenreProfile, String> {
+    reset_builtin_genre_inner(&default_config_dir(), &id)
+        .map_err(|e| map_cmd_err("reset_builtin_genre", e))
+}
+
+#[tauri::command]
+pub fn get_genre_glossary(id: String) -> Result<GenreGlossaryDto, String> {
+    get_genre_glossary_inner(&default_config_dir(), &id)
+        .map_err(|e| map_cmd_err("get_genre_glossary", e))
+}
+
+#[tauri::command]
+pub fn save_genre_glossary(id: String, content: String) -> Result<GenreGlossaryDto, String> {
+    save_genre_glossary_inner(&default_config_dir(), &id, &content)
+        .map_err(|e| map_cmd_err("save_genre_glossary", e))
+}
+
+#[tauri::command]
+pub async fn resolve_model_context_limit(
+    provider: LlmProviderKind,
+    base_url: String,
+    model: String,
+    user_fallback: u32,
+    api_key: Option<String>,
+) -> Result<ResolvedContextLimit, String> {
+    let p = create_provider_with_retry(provider, base_url, api_key, RetryPolicy::none())
+        .map_err(|e| map_cmd_err("resolve_model_context_limit", e))?;
+    Ok(resolve_effective_context_limit(p.as_ref(), &model, user_fallback, 512).await)
+}
+
+#[tauri::command]
 pub async fn check_llm_health(
     provider: LlmProviderKind,
     base_url: String,
     api_key: Option<String>,
 ) -> Result<ProviderHealth, String> {
-    let p = create_provider(provider, base_url, api_key).map_err(|e| e.to_string())?;
-    p.health_check().await.map_err(|e| e.to_string())
+    let p = create_provider_with_retry(provider, base_url, api_key, RetryPolicy::none())
+        .map_err(|e| map_cmd_err("check_llm_health", e))?;
+    p.health_check()
+        .await
+        .map_err(|e| map_cmd_err("check_llm_health", e))
 }
 
 #[tauri::command]
@@ -149,7 +282,7 @@ pub async fn list_workspace_projects(
 ) -> Result<Vec<WorkspaceProjectItem>, String> {
     list_workspace_projects_inner(Path::new(&workspace_dir))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| map_cmd_err("list_workspace_projects", e))
 }
 
 #[tauri::command]
@@ -159,17 +292,30 @@ pub async fn create_project(
     api_key: Option<String>,
 ) -> Result<CreatedProjectDto, String> {
     let needs_identity = input.title.trim().is_empty() || input.slug.trim().is_empty();
+    let probe_provider = create_provider_with_retry(
+        input.provider,
+        &input.base_url,
+        api_key.clone(),
+        RetryPolicy::none(),
+    )
+    .ok();
+
     if needs_identity {
         let (_guard, cancel) = state.begin_operation()?;
         state.events.emit(PipelineEvent::StageStarted {
             project_id: 0,
             stage: "identity".to_string(),
-            message: "주제·구상 프롬프트로 소설 제목과 프로젝트 슬러그를 자동 생성하는 중..."
-                .to_string(),
+            message: "Auto-generating novel title and slug from topic prompt...".to_string(),
         });
-        let provider =
-            create_provider(input.provider, &input.base_url, api_key).map_err(|e| e.to_string())?;
-        let res = create_project_with_provider(input, Some(provider.as_ref()), cancel).await;
+        let provider = make_provider_from_settings(input.provider, &input.base_url, api_key)?;
+        let res = create_project_with_provider(
+            input,
+            Some(provider.as_ref()),
+            probe_provider.as_deref(),
+            &default_config_dir(),
+            cancel,
+        )
+        .await;
         match res {
             Ok(dto) => {
                 state.events.emit(PipelineEvent::StageCompleted {
@@ -179,18 +325,25 @@ pub async fn create_project(
                 Ok(dto)
             }
             Err(err) => {
+                let msg = map_cmd_err("create_project", err);
                 state.events.emit(PipelineEvent::Error {
                     stage: "identity".to_string(),
                     recoverable: true,
-                    message: err.to_string(),
+                    message: msg.clone(),
                 });
-                Err(err.to_string())
+                Err(msg)
             }
         }
     } else {
-        create_project_with_provider(input, None, CancellationToken::new())
-            .await
-            .map_err(|e| e.to_string())
+        create_project_with_provider(
+            input,
+            None,
+            probe_provider.as_deref(),
+            &default_config_dir(),
+            CancellationToken::new(),
+        )
+        .await
+        .map_err(|e| map_cmd_err("create_project", e))
     }
 }
 
@@ -198,7 +351,7 @@ pub async fn create_project(
 pub async fn get_project_snapshot(project_dir: String) -> Result<ProjectSnapshot, String> {
     get_project_snapshot_inner(Path::new(&project_dir))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| map_cmd_err("get_project_snapshot", e))
 }
 
 #[tauri::command]
@@ -210,9 +363,9 @@ pub async fn run_synopsis(
     let (_guard, cancel) = state.begin_operation()?;
     let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
         .await
-        .map_err(|e| e.to_string())?;
-    let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| map_cmd_err("run_synopsis", e))?;
+    let provider =
+        make_provider_from_settings(project.llm_provider, &project.llm_base_url, api_key)?;
     let ctx = PipelineContext {
         db: &db,
         storage: &storage,
@@ -222,7 +375,7 @@ pub async fn run_synopsis(
     };
     generate_synopsis(&ctx, project.id, cancel)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| map_cmd_err("run_synopsis", e))
 }
 
 #[tauri::command]
@@ -233,7 +386,7 @@ pub async fn save_and_sync_synopsis(
 ) -> Result<bool, String> {
     save_synopsis_inner(Path::new(&project_dir), &synopsis_text)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| map_cmd_err("save_and_sync_synopsis", e))
 }
 
 #[tauri::command]
@@ -245,9 +398,9 @@ pub async fn run_treatments(
     let (_guard, cancel) = state.begin_operation()?;
     let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
         .await
-        .map_err(|e| e.to_string())?;
-    let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| map_cmd_err("run_treatments", e))?;
+    let provider =
+        make_provider_from_settings(project.llm_provider, &project.llm_base_url, api_key)?;
     let ctx = PipelineContext {
         db: &db,
         storage: &storage,
@@ -257,7 +410,7 @@ pub async fn run_treatments(
     };
     generate_treatments_cancellable(&ctx, project.id, cancel)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| map_cmd_err("run_treatments", e))
 }
 
 #[tauri::command]
@@ -268,9 +421,8 @@ pub async fn import_yaml_treatment(
 ) -> Result<Vec<Chapter>, String> {
     let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
         .await
-        .map_err(|e| e.to_string())?;
-    let provider = create_provider(project.llm_provider, &project.llm_base_url, None)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| map_cmd_err("import_yaml_treatment", e))?;
+    let provider = make_provider_from_settings(project.llm_provider, &project.llm_base_url, None)?;
     let ctx = PipelineContext {
         db: &db,
         storage: &storage,
@@ -280,7 +432,7 @@ pub async fn import_yaml_treatment(
     };
     import_treatment_yaml(&ctx, project.id, &yaml_content)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| map_cmd_err("import_yaml_treatment", e))
 }
 
 #[tauri::command]
@@ -293,9 +445,9 @@ pub async fn run_draft(
     let (_guard, cancel) = state.begin_operation()?;
     let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
         .await
-        .map_err(|e| e.to_string())?;
-    let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| map_cmd_err("run_draft", e))?;
+    let provider =
+        make_provider_from_settings(project.llm_provider, &project.llm_base_url, api_key)?;
     let ctx = PipelineContext {
         db: &db,
         storage: &storage,
@@ -306,12 +458,12 @@ pub async fn run_draft(
     if let Some(ch) = chapter_number {
         let one = draft_chapter(&ctx, project.id, ch, cancel)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| map_cmd_err("run_draft", e))?;
         Ok(vec![one])
     } else {
         draft_all_remaining(&ctx, project.id, cancel)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| map_cmd_err("run_draft", e))
     }
 }
 
@@ -324,9 +476,9 @@ pub async fn run_full_auto(
     let (_guard, cancel) = state.begin_operation()?;
     let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
         .await
-        .map_err(|e| e.to_string())?;
-    let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| map_cmd_err("run_full_auto", e))?;
+    let provider =
+        make_provider_from_settings(project.llm_provider, &project.llm_base_url, api_key)?;
     let ctx = PipelineContext {
         db: &db,
         storage: &storage,
@@ -336,7 +488,7 @@ pub async fn run_full_auto(
     };
     run_full_auto_pipeline(&ctx, project.id, &FullAutoConfig::default(), cancel)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| map_cmd_err("run_full_auto", e))
 }
 
 #[tauri::command]
@@ -356,9 +508,9 @@ pub async fn run_overlap_audit(
     let (_guard, cancel) = state.begin_operation()?;
     let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
         .await
-        .map_err(|e| e.to_string())?;
-    let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| map_cmd_err("run_overlap_audit", e))?;
+    let provider =
+        make_provider_from_settings(project.llm_provider, &project.llm_base_url, api_key)?;
     let ctx = PipelineContext {
         db: &db,
         storage: &storage,
@@ -377,7 +529,7 @@ pub async fn run_overlap_audit(
 
     let summary = audit_project_overlaps_cancellable(&ctx, project.id, &opts, cancel)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| map_cmd_err("run_overlap_audit", e))?;
     let report_text = fs::read_to_string(&summary.report_path).unwrap_or_default();
 
     Ok(OverlapAuditDto {
@@ -401,9 +553,9 @@ pub async fn run_proofread(
     let (_guard, cancel) = state.begin_operation()?;
     let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
         .await
-        .map_err(|e| e.to_string())?;
-    let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| map_cmd_err("run_proofread", e))?;
+    let provider =
+        make_provider_from_settings(project.llm_provider, &project.llm_base_url, api_key)?;
     let ctx = PipelineContext {
         db: &db,
         storage: &storage,
@@ -419,12 +571,12 @@ pub async fn run_proofread(
     if let Some(ch) = chapter_number {
         proofread_chapter_cancellable(&ctx, project.id, ch, &cfg, cancel)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| map_cmd_err("run_proofread", e))?;
         Ok(1)
     } else {
         let list = proofread_all_chapters_cancellable(&ctx, project.id, &cfg, cancel)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| map_cmd_err("run_proofread", e))?;
         Ok(list.len())
     }
 }
@@ -436,7 +588,7 @@ pub async fn get_chapter_diff_view(
 ) -> Result<ChapterDiffView, String> {
     get_chapter_diff_view_inner(Path::new(&project_dir), chapter_number)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| map_cmd_err("get_chapter_diff_view", e))
 }
 
 #[tauri::command]
@@ -448,19 +600,89 @@ pub async fn override_revision_patch(
 ) -> Result<ChapterDiffView, String> {
     override_revision_patch_inner(Path::new(&project_dir), chapter_number, patch_id, apply)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| map_cmd_err("override_revision_patch", e))
 }
 
 #[tauri::command]
 pub async fn run_export(project_dir: String, format: String) -> Result<Vec<String>, String> {
     run_export_inner(Path::new(&project_dir), &format)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| map_cmd_err("run_export", e))
 }
 
 // -----------------------------------------------------------------------------
 // Pure testable service implementations
 // -----------------------------------------------------------------------------
+
+pub(crate) fn get_app_settings_inner(config_dir: &Path) -> anyhow::Result<AppSettings> {
+    Ok(AppSettings::load_from_dir(config_dir)?)
+}
+
+pub(crate) fn save_app_settings_inner(
+    config_dir: &Path,
+    settings: AppSettings,
+) -> anyhow::Result<AppSettings> {
+    settings.save_to_dir(config_dir)?;
+    Ok(settings)
+}
+
+pub(crate) fn list_genres_inner(config_dir: &Path) -> anyhow::Result<Vec<GenreProfile>> {
+    let catalog = GenreCatalog::load_from_dir(config_dir)?;
+    Ok(catalog.list().to_vec())
+}
+
+pub(crate) fn save_genre_inner(
+    config_dir: &Path,
+    profile: GenreProfile,
+) -> anyhow::Result<GenreProfile> {
+    let mut catalog = GenreCatalog::load_from_dir(config_dir)?;
+    Ok(catalog.upsert(profile)?)
+}
+
+pub(crate) fn delete_genre_inner(config_dir: &Path, id: &str) -> anyhow::Result<Vec<GenreProfile>> {
+    let mut catalog = GenreCatalog::load_from_dir(config_dir)?;
+    catalog.delete(id)?;
+    Ok(catalog.list().to_vec())
+}
+
+pub(crate) fn reset_builtin_genre_inner(
+    config_dir: &Path,
+    id: &str,
+) -> anyhow::Result<GenreProfile> {
+    let mut catalog = GenreCatalog::load_from_dir(config_dir)?;
+    Ok(catalog.reset_builtin(id)?)
+}
+
+pub(crate) fn get_genre_glossary_inner(
+    config_dir: &Path,
+    id: &str,
+) -> anyhow::Result<GenreGlossaryDto> {
+    let catalog = GenreCatalog::load_from_dir(config_dir)?;
+    let (path, content) = catalog.read_glossary_text(id)?;
+    let entry_count = parse_glossary_entries(&content).len();
+    Ok(GenreGlossaryDto {
+        id: id.to_string(),
+        file_path: path.display().to_string(),
+        content,
+        entry_count,
+    })
+}
+
+pub(crate) fn save_genre_glossary_inner(
+    config_dir: &Path,
+    id: &str,
+    content: &str,
+) -> anyhow::Result<GenreGlossaryDto> {
+    let catalog = GenreCatalog::load_from_dir(config_dir)?;
+    let path = catalog.save_glossary_text(id, content)?;
+    let entry_count = parse_glossary_entries(content).len();
+    Ok(GenreGlossaryDto {
+        id: id.to_string(),
+        file_path: path.display().to_string(),
+        content: content.to_string(),
+        entry_count,
+    })
+}
 
 pub(crate) async fn list_workspace_projects_inner(
     workspace_dir: &Path,
@@ -478,19 +700,25 @@ pub(crate) async fn list_workspace_projects_inner(
         let storage = ProjectStorage::new(&path);
         if let Ok(cfg) = storage.read_project_toml() {
             let db_path = storage.db_path();
-            let current_stage = if db_path.is_file() {
+            let (current_stage, db_genre) = if db_path.is_file() {
                 let db = Database::connect(&db_path).await?;
                 db.get_project_by_slug(&cfg.slug)
                     .await
-                    .map(|p| format!("{:?}", p.current_stage))
-                    .unwrap_or_else(|_| "UNKNOWN".to_string())
+                    .map(|p| (format!("{:?}", p.current_stage), p.genre))
+                    .unwrap_or_else(|_| ("UNKNOWN".to_string(), String::new()))
             } else {
-                "TOPIC_SETUP".to_string()
+                ("TOPIC_SETUP".to_string(), String::new())
+            };
+            let genre = if !cfg.genre.trim().is_empty() {
+                cfg.genre
+            } else {
+                db_genre
             };
             items.push(WorkspaceProjectItem {
                 project_dir: path.display().to_string(),
                 slug: cfg.slug,
                 title: cfg.title,
+                genre,
                 target_chapters: i64::from(cfg.target_chapters),
                 current_stage,
                 llm_model: cfg.llm_model,
@@ -504,13 +732,16 @@ pub(crate) async fn list_workspace_projects_inner(
 #[cfg(test)]
 pub(crate) async fn create_project_inner(
     input: CreateProjectInput,
+    config_dir: &Path,
 ) -> anyhow::Result<CreatedProjectDto> {
-    create_project_with_provider(input, None, CancellationToken::new()).await
+    create_project_with_provider(input, None, None, config_dir, CancellationToken::new()).await
 }
 
 pub(crate) async fn create_project_with_provider(
     input: CreateProjectInput,
-    provider: Option<&dyn LlmProvider>,
+    identity_provider: Option<&dyn LlmProvider>,
+    context_probe_provider: Option<&dyn LlmProvider>,
+    config_dir: &Path,
     cancel: CancellationToken,
 ) -> anyhow::Result<CreatedProjectDto> {
     let auto_generated_title = input.title.trim().is_empty();
@@ -518,12 +749,36 @@ pub(crate) async fn create_project_with_provider(
     let workspace_path = Path::new(&input.workspace_dir);
     let prompts = PromptEngine::new();
 
+    let model_profile = match input.profile.as_str() {
+        "small" => ModelProfile::small(),
+        "large" => ModelProfile::large(),
+        _ => ModelProfile::medium_gemma4_31b(),
+    };
+
+    let (resolved_ctx, ctx_source) = match context_probe_provider {
+        Some(probe) => {
+            let res = resolve_effective_context_limit(
+                probe,
+                &input.model,
+                input.context_limit,
+                model_profile.safe_output_tokens + 512,
+            )
+            .await;
+            let src = match res.source {
+                ContextLimitSource::ApiDetected => "api_detected".to_string(),
+                ContextLimitSource::UserFallback => "user_fallback".to_string(),
+            };
+            (res.context_limit, src)
+        }
+        None => (input.context_limit, "user_fallback".to_string()),
+    };
+
     let identity = resolve_project_identity(
-        provider,
+        identity_provider,
         &prompts,
         workspace_path,
         &input.model,
-        input.context_limit,
+        resolved_ctx,
         &input.topic_prompt,
         Some(&input.title),
         Some(&input.slug),
@@ -531,32 +786,64 @@ pub(crate) async fn create_project_with_provider(
     )
     .await?;
 
-    let model_profile = match input.profile.as_str() {
-        "small" => ModelProfile::small(),
-        "large" => ModelProfile::large(),
-        _ => ModelProfile::medium_gemma4_31b(),
-    };
+    let mut genre_id = input.genre_id.trim().to_string();
+    let mut genre_name = input.genre_name.trim().to_string();
+    let mut glossary_text = input
+        .glossary_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if let Ok(catalog) = GenreCatalog::load_from_dir(config_dir) {
+        let matched = if !genre_id.is_empty() {
+            catalog.find(&genre_id)
+        } else if !genre_name.is_empty() {
+            catalog.find(&genre_name)
+        } else {
+            None
+        };
+        if let Some(g) = matched {
+            if genre_id.is_empty() {
+                genre_id = g.id.clone();
+            }
+            if genre_name.is_empty() {
+                genre_name = g.name_ko.clone();
+            }
+            if glossary_text.is_none() {
+                if let Ok((_, content)) = catalog.read_glossary_text(&g.id) {
+                    if !content.trim().is_empty() {
+                        glossary_text = Some(content);
+                    }
+                }
+            }
+        }
+    }
+
     let config = ProjectConfig {
         slug: identity.slug.clone(),
         title: identity.title.clone(),
+        genre_id,
+        genre: genre_name.clone(),
         target_chapters: input.target_chapters,
         chapter_min_chars: input.chapter_min_chars,
         chapter_max_chars: input.chapter_max_chars,
         llm_provider: input.provider,
         llm_base_url: input.base_url,
         llm_model: input.model,
-        context_limit: input.context_limit,
+        context_limit: resolved_ctx,
         model_profile,
     };
     let project_dir = workspace_path.join(&identity.slug);
     let storage = ProjectStorage::new(&project_dir);
     let db = Database::connect(&storage.db_path()).await?;
-    create_project_workspace(
+    create_project_workspace_with_glossary(
         &db,
         &storage,
         &config,
         &input.topic_prompt,
         &input.system_prompt,
+        glossary_text.as_deref(),
     )
     .await?;
 
@@ -564,6 +851,9 @@ pub(crate) async fn create_project_with_provider(
         project_dir: project_dir.display().to_string(),
         slug: identity.slug,
         title: identity.title,
+        genre: genre_name,
+        context_limit: resolved_ctx,
+        context_limit_source: ctx_source,
         auto_generated_title,
         auto_generated_slug,
     })
@@ -730,46 +1020,66 @@ mod tests {
 
     use super::*;
     use narratide_core::db::models::{ChapterStatus, NewChapter, NewRevisionPatch, PatchCategory};
+    use narratide_core::settings::AppLanguage;
     use tempfile::tempdir;
 
     #[tokio::test]
     async fn desktop_backend_creates_lists_snapshots_and_overrides_patch() {
         let ws = tempdir().unwrap();
-        let created = create_project_inner(CreateProjectInput {
-            workspace_dir: ws.path().display().to_string(),
-            slug: "desk-test".to_string(),
-            title: "데스크톱 테스트".to_string(),
-            topic_prompt: "주제 프롬프트".to_string(),
-            system_prompt: "시스템 프롬프트".to_string(),
-            target_chapters: 20,
-            chapter_min_chars: 2500,
-            chapter_max_chars: 5500,
-            profile: "medium".to_string(),
-            provider: LlmProviderKind::OpenAiCompat,
-            base_url: "http://127.0.0.1:1234/v1".to_string(),
-            model: "gemma-4-31b".to_string(),
-            context_limit: 24_576,
-        })
+        let cfg_dir = ws.path().join("config");
+        let created = create_project_inner(
+            CreateProjectInput {
+                workspace_dir: ws.path().display().to_string(),
+                slug: "desk-test".to_string(),
+                title: "데스크톱 테스트".to_string(),
+                genre_id: "wuxia".to_string(),
+                genre_name: "무협지".to_string(),
+                glossary_text: None,
+                topic_prompt: "주제 프롬프트".to_string(),
+                system_prompt: "시스템 프롬프트".to_string(),
+                target_chapters: 20,
+                chapter_min_chars: 2500,
+                chapter_max_chars: 5500,
+                profile: "medium".to_string(),
+                provider: LlmProviderKind::OpenAiCompat,
+                base_url: "http://127.0.0.1:1234/v1".to_string(),
+                model: "gemma-4-31b".to_string(),
+                context_limit: 24_576,
+            },
+            &cfg_dir,
+        )
         .await
         .unwrap();
+        assert_eq!(created.genre, "무협지");
+        assert_eq!(created.context_limit_source, "user_fallback");
         let proj_dir_str = created.project_dir;
+        assert!(Path::new(&proj_dir_str)
+            .join("00_prompts/glossary.txt")
+            .is_file());
 
         // Also verify auto title/slug fallback and instant direct synopsis saving.
-        let auto_created = create_project_inner(CreateProjectInput {
-            workspace_dir: ws.path().display().to_string(),
-            slug: "".to_string(),
-            title: "".to_string(),
-            topic_prompt: "만년설이 내리는 북부 관문에서 사라진 수비대를 찾는 이야기".to_string(),
-            system_prompt: "시스템 프롬프트".to_string(),
-            target_chapters: 5,
-            chapter_min_chars: 2500,
-            chapter_max_chars: 5500,
-            profile: "medium".to_string(),
-            provider: LlmProviderKind::OpenAiCompat,
-            base_url: "http://127.0.0.1:1234/v1".to_string(),
-            model: "gemma-4-31b".to_string(),
-            context_limit: 24_576,
-        })
+        let auto_created = create_project_inner(
+            CreateProjectInput {
+                workspace_dir: ws.path().display().to_string(),
+                slug: "".to_string(),
+                title: "".to_string(),
+                genre_id: String::new(),
+                genre_name: String::new(),
+                glossary_text: None,
+                topic_prompt: "만년설이 내리는 북부 관문에서 사라진 수비대를 찾는 이야기"
+                    .to_string(),
+                system_prompt: "시스템 프롬프트".to_string(),
+                target_chapters: 5,
+                chapter_min_chars: 2500,
+                chapter_max_chars: 5500,
+                profile: "medium".to_string(),
+                provider: LlmProviderKind::OpenAiCompat,
+                base_url: "http://127.0.0.1:1234/v1".to_string(),
+                model: "gemma-4-31b".to_string(),
+                context_limit: 24_576,
+            },
+            &cfg_dir,
+        )
         .await
         .unwrap();
         assert!(auto_created.auto_generated_title);
@@ -838,5 +1148,61 @@ mod tests {
         let exported = run_export_inner(&proj_path, "txt").await.unwrap();
         assert_eq!(exported.len(), 1);
         assert!(PathBuf::from(&exported[0]).is_file());
+    }
+
+    #[test]
+    fn desktop_backend_manages_settings_and_custom_genres() {
+        let tmp = tempdir().unwrap();
+        let cfg_dir = tmp.path().join("config");
+
+        let defaults = get_app_settings_inner(&cfg_dir).unwrap();
+        assert_eq!(defaults.language, AppLanguage::En);
+
+        let updated = save_app_settings_inner(
+            &cfg_dir,
+            AppSettings {
+                language: AppLanguage::Ko,
+                ai_retry_count: 4,
+                ..defaults
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.language, AppLanguage::Ko);
+        assert_eq!(get_app_settings_inner(&cfg_dir).unwrap().ai_retry_count, 4);
+
+        let initial_genres = list_genres_inner(&cfg_dir).unwrap();
+        assert_eq!(initial_genres.len(), 8);
+
+        let custom = save_genre_inner(
+            &cfg_dir,
+            GenreProfile {
+                id: "academy".to_string(),
+                name_ko: "아카데미물".to_string(),
+                name_en: "Academy Fantasy".to_string(),
+                description: "마법 학원 성장물".to_string(),
+                system_prompt: "학원물 전용 시스템 프롬프트".to_string(),
+                glossary_file: String::new(),
+                builtin: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(custom.id, "academy");
+
+        let g_dto = save_genre_glossary_inner(
+            &cfg_dir,
+            "academy",
+            "아르카나: 마법 학원 도시\n마도구: 마력 도구",
+        )
+        .unwrap();
+        assert_eq!(g_dto.entry_count, 2);
+        assert_eq!(
+            get_genre_glossary_inner(&cfg_dir, "academy")
+                .unwrap()
+                .entry_count,
+            2
+        );
+
+        let after_del = delete_genre_inner(&cfg_dir, "academy").unwrap();
+        assert_eq!(after_del.len(), 8);
     }
 }

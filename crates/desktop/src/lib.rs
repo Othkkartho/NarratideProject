@@ -3,18 +3,25 @@
 pub mod commands;
 pub mod state;
 
+use narratide_core::logging::{install_panic_hook, ErrorFileLayer};
+use narratide_core::updater::cleanup_old_binaries;
 use tauri::{Emitter, Manager};
+use tracing_subscriber::prelude::*;
 
 use crate::state::AppState;
 
 /// Configures and launches the Tauri v2 desktop application.
 pub fn run() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+    cleanup_old_binaries();
+
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(ErrorFileLayer::current_dir())
         .init();
+    install_panic_hook();
 
     let app_state = AppState::new();
     let mut rx = app_state.events.subscribe();
@@ -41,6 +48,18 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_app_defaults,
+            commands::get_app_settings,
+            commands::save_app_settings,
+            commands::list_error_logs,
+            commands::check_app_update,
+            commands::apply_app_update,
+            commands::list_genres,
+            commands::save_genre,
+            commands::delete_genre,
+            commands::reset_builtin_genre,
+            commands::get_genre_glossary,
+            commands::save_genre_glossary,
+            commands::resolve_model_context_limit,
             commands::check_llm_health,
             commands::list_workspace_projects,
             commands::create_project,

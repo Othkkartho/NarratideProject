@@ -55,6 +55,7 @@ pub struct PlotThreadItem {
 pub struct AssembledContext {
     // --- Protected Core (never trimmed) ---
     pub system_prompt: String,
+    pub genre: String,
     pub pov: String,
     pub style_guide: String,
     pub worldbuilding: String,
@@ -69,6 +70,7 @@ pub struct AssembledContext {
     pub next_beat_preview: Option<String>,
 
     // --- Trimmable 3-Tier Memory ---
+    pub glossary_terms: String,
     pub characters: Vec<MemoryCharacter>,
     pub prev_chapter_detailed: Option<String>,
     pub prev_chapter_ending_tail: String,
@@ -98,6 +100,33 @@ impl MemoryBuilder {
         total_beats: usize,
         prev_beat_tail: &str,
         next_beat_preview: Option<String>,
+    ) -> CoreResult<AssembledContext> {
+        Self::assemble_for_beat_with_glossary(
+            db,
+            project,
+            profile,
+            chapter,
+            beat,
+            total_beats,
+            prev_beat_tail,
+            next_beat_preview,
+            "",
+        )
+        .await
+    }
+
+    /// Assembles Tier 1/2/3 memory including formatted genre glossary terms.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn assemble_for_beat_with_glossary(
+        db: &Database,
+        project: &Project,
+        profile: &ModelProfile,
+        chapter: &Chapter,
+        beat: &ChapterBeat,
+        total_beats: usize,
+        prev_beat_tail: &str,
+        next_beat_preview: Option<String>,
+        glossary_terms: &str,
     ) -> CoreResult<AssembledContext> {
         let all_characters = db.list_characters(project.id).await?;
         let beat_char_ids: Vec<i64> =
@@ -185,6 +214,7 @@ impl MemoryBuilder {
 
         let mut ctx = AssembledContext {
             system_prompt: project.system_prompt.clone(),
+            genre: project.genre.clone(),
             pov: project.pov.clone(),
             style_guide: project.style_guide.clone(),
             worldbuilding: project.worldbuilding.clone(),
@@ -197,6 +227,7 @@ impl MemoryBuilder {
             current_beat_instruction: beat.instruction.clone(),
             beat_target_chars: beat.target_chars,
             next_beat_preview,
+            glossary_terms: glossary_terms.to_string(),
             characters,
             prev_chapter_detailed,
             prev_chapter_ending_tail,
@@ -258,6 +289,9 @@ impl MemoryBuilder {
                 &mut ctx.applied_trims,
             ) {
                 // Trimmed a tail slice.
+            } else if !ctx.glossary_terms.is_empty() {
+                ctx.glossary_terms.clear();
+                ctx.applied_trims.push("dropped_glossary_terms".to_string());
             } else {
                 break;
             }
@@ -298,9 +332,11 @@ fn shrink_tail_step(
 fn estimate_context_tokens(ctx: &AssembledContext, estimator: &TokenEstimator) -> u32 {
     let mut sum = 0_u32;
     sum += estimator.estimate_tokens(&ctx.system_prompt);
+    sum += estimator.estimate_tokens(&ctx.genre);
     sum += estimator.estimate_tokens(&ctx.pov);
     sum += estimator.estimate_tokens(&ctx.style_guide);
     sum += estimator.estimate_tokens(&ctx.worldbuilding);
+    sum += estimator.estimate_tokens(&ctx.glossary_terms);
     sum += estimator.estimate_tokens(&ctx.chapter_title);
     sum += estimator.estimate_tokens(&ctx.current_treatment);
     for d in &ctx.key_dialogues {
@@ -360,6 +396,7 @@ mod tests {
         let long_hangul = "가".repeat(400);
         AssembledContext {
             system_prompt: "고정 시스템 프롬프트".to_string(),
+            genre: "판타지".to_string(),
             pov: "3인칭 제한 시점".to_string(),
             style_guide: "간결한 문체".to_string(),
             worldbuilding: "북부 설원".to_string(),
@@ -372,6 +409,7 @@ mod tests {
             current_beat_instruction: "현재 비트 지시사항".to_string(),
             beat_target_chars: 1100,
             next_beat_preview: Some("다음 비트 예고".to_string()),
+            glossary_terms: String::new(),
             characters: vec![
                 MemoryCharacter {
                     id: 1,

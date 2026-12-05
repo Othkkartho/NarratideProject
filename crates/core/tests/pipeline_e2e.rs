@@ -267,6 +267,11 @@ impl LlmProvider for MockNovelLlm {
             provider: LlmProviderKind::OpenAiCompat,
             base_url: "mock://local".to_string(),
             available_models: vec!["mock-gemma4-31b".to_string()],
+            models: vec![ModelInfo {
+                id: "mock-gemma4-31b".to_string(),
+                owned_by: Some("mock".to_string()),
+                context_length: Some(24_576),
+            }],
             detail: "mock ok".to_string(),
         })
     }

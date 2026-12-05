@@ -1,7 +1,8 @@
-//! Narratide CLI: full 5-stage local-LLM long-form Korean novel writing workflow.
+//! Narratide CLI: full 6-stage local-LLM Korean novel writing workflow.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -13,7 +14,12 @@ use narratide_core::db::models::ChapterStatus;
 use narratide_core::db::Database;
 use narratide_core::events::{EventBus, PipelineEvent};
 use narratide_core::export::{export_project, ExportFormat};
-use narratide_core::llm::create_provider;
+use narratide_core::genre::{GenreCatalog, GenreProfile};
+use narratide_core::llm::retry::RetryPolicy;
+use narratide_core::llm::{
+    create_provider_with_retry, resolve_effective_context_limit, ContextLimitSource, LlmProvider,
+};
+use narratide_core::logging::{install_panic_hook, log_error, ErrorFileLayer};
 use narratide_core::pipeline::auto::{run_full_auto_pipeline, FullAutoConfig};
 use narratide_core::pipeline::drafting::{draft_all_remaining, draft_chapter};
 use narratide_core::pipeline::overlap::{audit_project_overlaps_cancellable, OverlapAuditOptions};
@@ -21,21 +27,25 @@ use narratide_core::pipeline::proofread::{
     proofread_all_chapters_cancellable, proofread_chapter_cancellable, ProofreadConfig,
 };
 use narratide_core::pipeline::synopsis::{
-    create_project_workspace, generate_synopsis, resolve_project_identity, sync_synopsis_from_file,
+    create_project_workspace_with_glossary, generate_synopsis, resolve_project_identity,
+    sync_synopsis_from_file,
 };
 use narratide_core::pipeline::treatment::{generate_treatments_cancellable, import_treatment_yaml};
 use narratide_core::pipeline::PipelineContext;
 use narratide_core::prompt::PromptEngine;
+use narratide_core::settings::{AppLanguage, AppSettings};
 use narratide_core::storage::ProjectStorage;
+use narratide_core::updater::{check_for_update, cleanup_old_binaries, download_and_apply_update};
 use tokio_util::sync::CancellationToken;
+use tracing_subscriber::prelude::*;
 
-const DEFAULT_SYSTEM_PROMPT: &str = "당신은 일관성 있는 세계관, 생동감 있는 인물, 절제된 한국어 문장을 구사하는 장편 소설가입니다. 시점을 일관되게 유지하고, 번역투와 설명조를 피하며, 장면과 행동으로 서술하세요.";
+const DEFAULT_SYSTEM_PROMPT: &str = "당신은 일관성 있는 세계관, 생동감 있는 인물, 절제된 한국어 문장을 구사하는 소설가입니다. 시점을 일관되게 유지하고, 번역투와 설명조를 피하며, 장면과 행동으로 서술하세요.";
 
 #[derive(Debug, Parser)]
 #[command(
     name = "narratide",
     version,
-    about = "Local-LLM long-form Korean novel writing engine (LM Studio / Ollama)"
+    about = "Local-LLM novel writing engine (LM Studio / Ollama)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -93,12 +103,27 @@ enum Commands {
         api_key: Option<String>,
     },
 
-    /// Stage 1: Create a new novel project workspace with topic & persistent system prompt.
+    /// Manage novel genres, per-genre system prompts, and glossary files.
+    Genres {
+        #[command(subcommand)]
+        action: GenresAction,
+    },
+
+    /// Manage global app settings (language, retry policy, GitHub releases updates).
+    Settings {
+        #[command(subcommand)]
+        action: SettingsAction,
+    },
+
+    /// Stage 1: Create a new novel project workspace with topic, genre, glossary & system prompt.
     Init {
         #[arg(long)]
         slug: Option<String>,
         #[arg(long)]
         title: Option<String>,
+        /// Genre ID or display name from `narratide genres list` (e.g. wuxia, modern_fantasy).
+        #[arg(long, default_value = "general_fiction")]
+        genre: String,
         #[arg(long)]
         topic: Option<String>,
         #[arg(long)]
@@ -107,6 +132,9 @@ enum Commands {
         system: Option<String>,
         #[arg(long)]
         system_file: Option<PathBuf>,
+        /// Optional custom glossary file copied to the project's `00_prompts/glossary.txt`.
+        #[arg(long)]
+        glossary_file: Option<PathBuf>,
         #[arg(long, default_value_t = RECOMMENDED_CHAPTERS)]
         chapters: u32,
         #[arg(long, default_value_t = DEFAULT_CHAPTER_MIN_CHARS)]
@@ -121,10 +149,11 @@ enum Commands {
         base_url: String,
         #[arg(long, default_value = "gemma-4-31b")]
         model: String,
+        /// Fallback context limit used when the LLM server API does not expose model context size.
         #[arg(long, default_value_t = 24_576)]
         context_limit: u32,
-        #[arg(long, default_value = "./projects")]
-        workspace_dir: PathBuf,
+        #[arg(long)]
+        workspace_dir: Option<PathBuf>,
         #[arg(long)]
         api_key: Option<String>,
         /// Automatically run Stages 1 through 6 end-to-end after initialization.
@@ -221,31 +250,118 @@ enum Commands {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum GenresAction {
+    /// List all built-in and custom genres.
+    List,
+    /// Show details, system prompt, and glossary path for a genre.
+    Show { id: String },
+    /// Add or update a custom genre profile.
+    Add {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name_ko: String,
+        #[arg(long)]
+        name_en: Option<String>,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long)]
+        system: Option<String>,
+        #[arg(long)]
+        system_file: Option<PathBuf>,
+        #[arg(long)]
+        glossary_file: Option<PathBuf>,
+    },
+    /// Update the system prompt profile for a genre.
+    SetPrompt {
+        id: String,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long)]
+        prompt_file: Option<PathBuf>,
+    },
+    /// Update the glossary file contents for a genre.
+    SetGlossary {
+        id: String,
+        #[arg(long)]
+        content: Option<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Delete a custom genre profile.
+    Delete { id: String },
+    /// Reset a built-in genre's system prompt and starter glossary to defaults.
+    Reset { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum SettingsAction {
+    /// Show current application settings (`./config/settings.toml`).
+    Show,
+    /// Update application settings.
+    Set {
+        #[arg(long)]
+        language: Option<String>,
+        #[arg(long)]
+        retry_count: Option<u32>,
+        #[arg(long)]
+        retry_backoff_ms: Option<u64>,
+        #[arg(long)]
+        github_repo: Option<String>,
+        #[arg(long)]
+        workspace_dir: Option<String>,
+        #[arg(long)]
+        auto_check_updates: Option<bool>,
+    },
+    /// Check GitHub Releases for a newer version.
+    CheckUpdate,
+    /// Download and install the latest GitHub Release if a newer version is available.
+    Update,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .init();
+    cleanup_old_binaries();
 
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(ErrorFileLayer::current_dir())
+        .init();
+    install_panic_hook();
+
+    if let Err(err) = run().await {
+        log_error("cli", &format!("{err:#}"));
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let settings = AppSettings::load_default();
 
     match cli.command {
-        Commands::Info => cmd_info(),
+        Commands::Info => cmd_info(&settings),
         Commands::Doctor {
             provider,
             base_url,
             api_key,
-        } => cmd_doctor(provider.into(), &base_url, api_key).await?,
+        } => cmd_doctor(&settings, provider.into(), &base_url, api_key).await?,
+        Commands::Genres { action } => cmd_genres(&settings, action)?,
+        Commands::Settings { action } => cmd_settings(action).await?,
         Commands::Init {
             slug,
             title,
+            genre,
             topic,
             topic_file,
             system,
             system_file,
+            glossary_file,
             chapters,
             min_chars,
             max_chars,
@@ -258,11 +374,41 @@ async fn main() -> anyhow::Result<()> {
             api_key,
             full_auto,
         } => {
+            let workspace_dir = workspace_dir
+                .unwrap_or_else(|| PathBuf::from(settings.default_workspace_dir.clone()));
+            let catalog = GenreCatalog::load_default()?;
+            let matched_genre = catalog.find(&genre).cloned();
+            let (genre_id, genre_display) = match &matched_genre {
+                Some(g) => (
+                    g.id.clone(),
+                    match settings.language {
+                        AppLanguage::En => g.name_en.clone(),
+                        AppLanguage::Ko => g.name_ko.clone(),
+                    },
+                ),
+                None => (String::new(), genre.trim().to_string()),
+            };
+
             let topic_prompt = read_inline_or_file(topic, topic_file, "topic")?;
             let system_prompt = match (system, system_file) {
-                (None, None) => DEFAULT_SYSTEM_PROMPT.to_string(),
+                (None, None) => matched_genre
+                    .as_ref()
+                    .map(|g| g.system_prompt.clone())
+                    .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string()),
                 (s, f) => read_inline_or_file(s, f, "system")?,
             };
+            let glossary_text =
+                match glossary_file {
+                    Some(path) => Some(std::fs::read_to_string(&path).with_context(|| {
+                        format!("failed to read glossary file {}", path.display())
+                    })?),
+                    None => matched_genre
+                        .as_ref()
+                        .and_then(|g| catalog.read_glossary_text(&g.id).ok())
+                        .map(|(_, content)| content)
+                        .filter(|c| !c.trim().is_empty()),
+                };
+
             let model_profile = match profile {
                 ProfileArg::Small => ModelProfile::small(),
                 ProfileArg::Medium => ModelProfile::medium_gemma4_31b(),
@@ -271,11 +417,30 @@ async fn main() -> anyhow::Result<()> {
             let provider_kind: LlmProviderKind = provider.into();
             let prompts = PromptEngine::new();
             let cancel = install_ctrl_c_cancel();
+            let probe_provider = create_provider_with_retry(
+                provider_kind,
+                &base_url,
+                api_key.clone(),
+                RetryPolicy::none(),
+            )?;
+            let resolved_ctx = resolve_effective_context_limit(
+                probe_provider.as_ref(),
+                &model,
+                context_limit,
+                model_profile.safe_output_tokens + 512,
+            )
+            .await;
+
             let llm_provider = if title.as_deref().map(str::trim).unwrap_or("").is_empty()
                 || slug.as_deref().map(str::trim).unwrap_or("").is_empty()
                 || full_auto
             {
-                Some(create_provider(provider_kind, &base_url, api_key.clone())?)
+                Some(provider_from_settings(
+                    &settings,
+                    provider_kind,
+                    &base_url,
+                    api_key.clone(),
+                )?)
             } else {
                 None
             };
@@ -285,7 +450,7 @@ async fn main() -> anyhow::Result<()> {
                 &prompts,
                 &workspace_dir,
                 &model,
-                context_limit,
+                resolved_ctx.context_limit,
                 &topic_prompt,
                 title.as_deref(),
                 slug.as_deref(),
@@ -296,26 +461,59 @@ async fn main() -> anyhow::Result<()> {
             let config = ProjectConfig {
                 slug: identity.slug.clone(),
                 title: identity.title,
+                genre_id,
+                genre: genre_display,
                 target_chapters: chapters,
                 chapter_min_chars: min_chars,
                 chapter_max_chars: max_chars,
                 llm_provider: provider_kind,
                 llm_base_url: base_url,
                 llm_model: model,
-                context_limit,
+                context_limit: resolved_ctx.context_limit,
                 model_profile,
             };
             let project_dir = workspace_dir.join(&identity.slug);
             let storage = ProjectStorage::new(&project_dir);
             let db = Database::connect(&storage.db_path()).await?;
-            let project =
-                create_project_workspace(&db, &storage, &config, &topic_prompt, &system_prompt)
-                    .await?;
-            println!(
-                "프로젝트 생성 완료: {} (slug={}, id={})",
-                project.title, project.slug, project.id
-            );
-            println!("작업 경로: {}", project_dir.display());
+            let project = create_project_workspace_with_glossary(
+                &db,
+                &storage,
+                &config,
+                &topic_prompt,
+                &system_prompt,
+                glossary_text.as_deref(),
+            )
+            .await?;
+
+            let ctx_src_label = match (resolved_ctx.source, settings.language) {
+                (ContextLimitSource::ApiDetected, AppLanguage::En) => "API-detected",
+                (ContextLimitSource::ApiDetected, AppLanguage::Ko) => "API 자동 감지",
+                (ContextLimitSource::UserFallback, AppLanguage::En) => "user fallback",
+                (ContextLimitSource::UserFallback, AppLanguage::Ko) => "사용자 입력값",
+            };
+            if settings.language == AppLanguage::En {
+                println!(
+                    "Project created: {} (slug={}, genre={}, id={}, ctx={} [{}])",
+                    project.title,
+                    project.slug,
+                    project.genre,
+                    project.id,
+                    project.context_limit,
+                    ctx_src_label
+                );
+                println!("Workspace: {}", project_dir.display());
+            } else {
+                println!(
+                    "프로젝트 생성 완료: {} (slug={}, 장르={}, id={}, ctx={} [{}])",
+                    project.title,
+                    project.slug,
+                    project.genre,
+                    project.id,
+                    project.context_limit,
+                    ctx_src_label
+                );
+                println!("작업 경로: {}", project_dir.display());
+            }
 
             if full_auto {
                 let events = EventBus::default();
@@ -332,11 +530,16 @@ async fn main() -> anyhow::Result<()> {
                     run_full_auto_pipeline(&ctx, project.id, &FullAutoConfig::default(), cancel)
                         .await?;
                 println!(
-                    "\nFull-Auto 완결: {} ({}편 집필, 퇴고 {}편, 내보내기 {:?})",
+                    "\nFull-Auto completed: {} ({} drafted, {} proofread, exports {:?})",
                     summary.title,
                     summary.chapters_drafted,
                     summary.chapters_proofread,
                     summary.exported_paths
+                );
+            } else if settings.language == AppLanguage::En {
+                println!(
+                    "Next step: narratide synopsis --project-dir {}",
+                    project_dir.display()
                 );
             } else {
                 println!(
@@ -351,7 +554,12 @@ async fn main() -> anyhow::Result<()> {
             show_thinking,
         } => {
             let (db, storage, project, prompts, events) = load_project(&project_dir).await?;
-            let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)?;
+            let provider = provider_from_settings(
+                &settings,
+                project.llm_provider,
+                &project.llm_base_url,
+                api_key,
+            )?;
             let _printer = spawn_event_printer(&events, show_thinking);
             let cancel = install_ctrl_c_cancel();
             let ctx = PipelineContext {
@@ -365,14 +573,14 @@ async fn main() -> anyhow::Result<()> {
                 run_full_auto_pipeline(&ctx, project.id, &FullAutoConfig::default(), cancel)
                     .await?;
             println!(
-                "\nFull-Auto 완결: {} ({}편 집필, 퇴고 {}편, 내보내기 {:?})",
+                "\nFull-Auto completed: {} ({} drafted, {} proofread, exports {:?})",
                 summary.title,
                 summary.chapters_drafted,
                 summary.chapters_proofread,
                 summary.exported_paths
             );
         }
-        Commands::Status { project_dir } => cmd_status(&project_dir).await?,
+        Commands::Status { project_dir } => cmd_status(&settings, &project_dir).await?,
         Commands::Synopsis {
             project_dir,
             sync,
@@ -380,7 +588,12 @@ async fn main() -> anyhow::Result<()> {
             show_thinking,
         } => {
             let (db, storage, project, prompts, events) = load_project(&project_dir).await?;
-            let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)?;
+            let provider = provider_from_settings(
+                &settings,
+                project.llm_provider,
+                &project.llm_base_url,
+                api_key,
+            )?;
             let _printer = spawn_event_printer(&events, show_thinking);
             let cancel = install_ctrl_c_cancel();
             let ctx = PipelineContext {
@@ -395,15 +608,15 @@ async fn main() -> anyhow::Result<()> {
                 println!(
                     "{}",
                     if changed {
-                        "수정된 synopsis.txt를 DB에 동기화했습니다."
+                        "Synced modified synopsis.txt to SQLite."
                     } else {
-                        "synopsis.txt 변경 사항이 없습니다."
+                        "No changes detected in synopsis.txt."
                     }
                 );
             } else {
                 let updated = generate_synopsis(&ctx, project.id, cancel).await?;
                 println!(
-                    "\n시놉시스 생성 완료 (장르: {}, 시점: {}) -> {}",
+                    "\nSynopsis complete (genre: {}, pov: {}) -> {}",
                     updated.genre,
                     updated.pov,
                     storage
@@ -419,7 +632,12 @@ async fn main() -> anyhow::Result<()> {
             api_key,
         } => {
             let (db, storage, project, prompts, events) = load_project(&project_dir).await?;
-            let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)?;
+            let provider = provider_from_settings(
+                &settings,
+                project.llm_provider,
+                &project.llm_base_url,
+                api_key,
+            )?;
             let _printer = spawn_event_printer(&events, false);
             let ctx = PipelineContext {
                 db: &db,
@@ -437,7 +655,7 @@ async fn main() -> anyhow::Result<()> {
                 generate_treatments_cancellable(&ctx, project.id, cancel).await?
             };
             println!(
-                "트리트먼트 {}편 저장 완료 -> {}",
+                "Saved {} chapter treatments -> {}",
                 chapters.len(),
                 storage.root_dir().join("02_treatments").display()
             );
@@ -450,7 +668,12 @@ async fn main() -> anyhow::Result<()> {
             show_thinking,
         } => {
             let (db, storage, project, prompts, events) = load_project(&project_dir).await?;
-            let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)?;
+            let provider = provider_from_settings(
+                &settings,
+                project.llm_provider,
+                &project.llm_base_url,
+                api_key,
+            )?;
             let _printer = spawn_event_printer(&events, show_thinking);
             let cancel = install_ctrl_c_cancel();
             let ctx = PipelineContext {
@@ -464,12 +687,12 @@ async fn main() -> anyhow::Result<()> {
             if let Some(ch_num) = chapter {
                 let done = draft_chapter(&ctx, project.id, ch_num, cancel).await?;
                 println!(
-                    "\n{}편 집필 완료 ({}자)",
+                    "\nChapter {} drafted ({} chars)",
                     done.chapter_number, done.draft_char_count
                 );
             } else if all {
                 let done = draft_all_remaining(&ctx, project.id, cancel).await?;
-                println!("\n총 {}편 집필 완료", done.len());
+                println!("\nDrafted {} remaining chapters", done.len());
             } else {
                 let chapters = db.list_chapters(project.id).await?;
                 let next = chapters
@@ -482,12 +705,10 @@ async fn main() -> anyhow::Result<()> {
                                 | ChapterStatus::Drafting
                         )
                     })
-                    .context(
-                        "집필 대기 중인 회차가 없습니다. --chapter N 또는 --all 을 확인하세요.",
-                    )?;
+                    .context("No pending chapters to draft. Specify --chapter N or --all.")?;
                 let done = draft_chapter(&ctx, project.id, next.chapter_number, cancel).await?;
                 println!(
-                    "\n{}편 집필 완료 ({}자)",
+                    "\nChapter {} drafted ({} chars)",
                     done.chapter_number, done.draft_char_count
                 );
             }
@@ -500,7 +721,12 @@ async fn main() -> anyhow::Result<()> {
             api_key,
         } => {
             let (db, storage, project, prompts, events) = load_project(&project_dir).await?;
-            let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)?;
+            let provider = provider_from_settings(
+                &settings,
+                project.llm_provider,
+                &project.llm_base_url,
+                api_key,
+            )?;
             let _printer = spawn_event_printer(&events, false);
             let ctx = PipelineContext {
                 db: &db,
@@ -520,7 +746,7 @@ async fn main() -> anyhow::Result<()> {
             let summary =
                 audit_project_overlaps_cancellable(&ctx, project.id, &opts, cancel).await?;
             println!(
-                "중복 검증 완료: 리포트 {}건, 중복 발견 {}건, 외국어 {}건, 메타기호 {}건\n리포트: {}",
+                "Overlap audit complete: reports={}, findings={}, foreign={}, meta={}\nReport: {}",
                 summary.reports_created,
                 summary.total_findings,
                 summary.foreign_script_hits,
@@ -536,7 +762,12 @@ async fn main() -> anyhow::Result<()> {
             api_key,
         } => {
             let (db, storage, project, prompts, events) = load_project(&project_dir).await?;
-            let provider = create_provider(project.llm_provider, &project.llm_base_url, api_key)?;
+            let provider = provider_from_settings(
+                &settings,
+                project.llm_provider,
+                &project.llm_base_url,
+                api_key,
+            )?;
             let _printer = spawn_event_printer(&events, false);
             let ctx = PipelineContext {
                 db: &db,
@@ -554,7 +785,7 @@ async fn main() -> anyhow::Result<()> {
                 let s =
                     proofread_chapter_cancellable(&ctx, project.id, ch_num, &cfg, cancel).await?;
                 println!(
-                    "{}편 퇴고 완료: 적용 {}건 / 가드레일 거부 {}건 / 보존율 {:.2} / 잔여 외국어 {}건\n저장: {}",
+                    "Chapter {} proofread: applied={}, rejected={}, retention={:.2}, foreign_left={}\nSaved: {}",
                     s.chapter_number,
                     s.applied_count,
                     s.rejected_count,
@@ -565,9 +796,9 @@ async fn main() -> anyhow::Result<()> {
             } else if all {
                 let list =
                     proofread_all_chapters_cancellable(&ctx, project.id, &cfg, cancel).await?;
-                println!("총 {}편 퇴고 완료", list.len());
+                println!("Proofread {} chapters", list.len());
             } else {
-                bail!("--chapter N 또는 --all 중 하나를 지정하세요.");
+                bail!("Specify either --chapter N or --all.");
             }
         }
         Commands::Export {
@@ -578,18 +809,18 @@ async fn main() -> anyhow::Result<()> {
             match format {
                 ExportFormatArg::Txt => {
                     let p = export_project(&db, &storage, project.id, ExportFormat::Txt).await?;
-                    println!("내보내기 완료: {}", p.display());
+                    println!("Exported: {}", p.display());
                 }
                 ExportFormatArg::Md => {
                     let p =
                         export_project(&db, &storage, project.id, ExportFormat::Markdown).await?;
-                    println!("내보내기 완료: {}", p.display());
+                    println!("Exported: {}", p.display());
                 }
                 ExportFormatArg::Both => {
                     let txt = export_project(&db, &storage, project.id, ExportFormat::Txt).await?;
                     let md =
                         export_project(&db, &storage, project.id, ExportFormat::Markdown).await?;
-                    println!("내보내기 완료:\n- {}\n- {}", txt.display(), md.display());
+                    println!("Exported:\n- {}\n- {}", txt.display(), md.display());
                 }
             }
         }
@@ -598,13 +829,27 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn cmd_info() {
+fn provider_from_settings(
+    settings: &AppSettings,
+    kind: LlmProviderKind,
+    base_url: &str,
+    api_key: Option<String>,
+) -> anyhow::Result<Arc<dyn LlmProvider>> {
+    let policy = RetryPolicy::new(settings.ai_retry_count, settings.ai_retry_backoff_ms);
+    Ok(create_provider_with_retry(kind, base_url, api_key, policy)?)
+}
+
+fn cmd_info(settings: &AppSettings) {
     let default_cfg = ProjectConfig::default_gemma4_31b("example-novel", "Example Novel");
     let small = ModelProfile::small();
     let medium = ModelProfile::medium_gemma4_31b();
     let large = ModelProfile::large();
 
-    println!("Narratide Core v{}", env!("CARGO_PKG_VERSION"));
+    println!(
+        "Narratide Core v{} (lang={})",
+        env!("CARGO_PKG_VERSION"),
+        settings.language.as_code()
+    );
     println!(
         "Chapter length range : default {}~{} chars (hard max {} chars)",
         DEFAULT_CHAPTER_MIN_CHARS, DEFAULT_CHAPTER_MAX_CHARS, MAX_CHAPTER_CHARS
@@ -621,60 +866,282 @@ fn cmd_info() {
         default_cfg.context_limit
     );
     println!(
+        "AI retry policy      : max_retries={}, backoff={}ms",
+        settings.ai_retry_count, settings.ai_retry_backoff_ms
+    );
+    println!(
         "Profiles (chars/beat): Small={}, Medium(Gemma4-31B)={}, Large={}",
         small.target_chars_per_beat, medium.target_chars_per_beat, large.target_chars_per_beat
     );
 }
 
 async fn cmd_doctor(
+    settings: &AppSettings,
     kind: LlmProviderKind,
     base_url: &str,
     api_key: Option<String>,
 ) -> anyhow::Result<()> {
-    let provider = create_provider(kind, base_url, api_key)?;
+    let provider = create_provider_with_retry(kind, base_url, api_key, RetryPolicy::none())?;
     let health = provider.health_check().await?;
-    println!(
-        "연결 상태 : {}",
-        if health.ok { "정상 (OK)" } else { "실패" }
-    );
-    println!("프로바이더: {:?} ({})", health.provider, health.base_url);
-    println!("세부 정보 : {}", health.detail);
-    println!("모델 목록 : {:?}", health.available_models);
+    if settings.language == AppLanguage::En {
+        println!("Connection : {}", if health.ok { "OK" } else { "FAILED" });
+        println!("Provider   : {:?} ({})", health.provider, health.base_url);
+        println!("Detail     : {}", health.detail);
+        println!("Models     : {:?}", health.available_models);
+    } else {
+        println!(
+            "연결 상태 : {}",
+            if health.ok { "정상 (OK)" } else { "실패" }
+        );
+        println!("프로바이더: {:?} ({})", health.provider, health.base_url);
+        println!("세부 정보 : {}", health.detail);
+        println!("모델 목록 : {:?}", health.available_models);
+    }
     Ok(())
 }
 
-async fn cmd_status(project_dir: &Path) -> anyhow::Result<()> {
+fn cmd_genres(settings: &AppSettings, action: GenresAction) -> anyhow::Result<()> {
+    let mut catalog = GenreCatalog::load_default()?;
+    match action {
+        GenresAction::List => {
+            for g in catalog.list() {
+                let kind = if g.builtin { "builtin" } else { "custom" };
+                let label = match settings.language {
+                    AppLanguage::En => format!("{} ({})", g.name_en, g.name_ko),
+                    AppLanguage::Ko => format!("{} ({})", g.name_ko, g.name_en),
+                };
+                println!("- [{}] {} [{}] -> {}", g.id, label, kind, g.glossary_file);
+            }
+        }
+        GenresAction::Show { id } => {
+            let g = catalog
+                .find(&id)
+                .with_context(|| format!("genre '{id}' not found"))?
+                .clone();
+            let (glossary_path, glossary_text) = catalog.read_glossary_text(&g.id)?;
+            println!("ID          : {}", g.id);
+            println!("Name (EN/KO): {} / {}", g.name_en, g.name_ko);
+            println!("Built-in    : {}", g.builtin);
+            println!("Description : {}", g.description);
+            println!("SystemPrompt: {}", g.system_prompt);
+            println!("GlossaryFile: {}", glossary_path.display());
+            if !glossary_text.trim().is_empty() {
+                println!("--- Glossary ---\n{glossary_text}");
+            }
+        }
+        GenresAction::Add {
+            id,
+            name_ko,
+            name_en,
+            description,
+            system,
+            system_file,
+            glossary_file,
+        } => {
+            let system_prompt = match (system, system_file) {
+                (None, None) => DEFAULT_SYSTEM_PROMPT.to_string(),
+                (s, f) => read_inline_or_file(s, f, "system")?,
+            };
+            let saved = catalog.upsert(GenreProfile {
+                id,
+                name_ko: name_ko.clone(),
+                name_en: name_en.unwrap_or(name_ko),
+                description,
+                system_prompt,
+                glossary_file: String::new(),
+                builtin: false,
+            })?;
+            if let Some(gf) = glossary_file {
+                let content = std::fs::read_to_string(&gf)
+                    .with_context(|| format!("failed to read glossary file {}", gf.display()))?;
+                catalog.save_glossary_text(&saved.id, &content)?;
+            }
+            println!("Saved genre '{}' ({})", saved.id, saved.name_en);
+        }
+        GenresAction::SetPrompt {
+            id,
+            prompt,
+            prompt_file,
+        } => {
+            let mut g = catalog
+                .find(&id)
+                .with_context(|| format!("genre '{id}' not found"))?
+                .clone();
+            g.system_prompt = read_inline_or_file(prompt, prompt_file, "prompt")?;
+            let saved = catalog.upsert(g)?;
+            println!("Updated system prompt for genre '{}'", saved.id);
+        }
+        GenresAction::SetGlossary { id, content, file } => {
+            let g = catalog
+                .find(&id)
+                .with_context(|| format!("genre '{id}' not found"))?
+                .clone();
+            let text = read_inline_or_file(content, file, "content")?;
+            let path = catalog.save_glossary_text(&g.id, &text)?;
+            println!("Saved glossary for '{}' -> {}", g.id, path.display());
+        }
+        GenresAction::Delete { id } => {
+            catalog.delete(&id)?;
+            println!("Deleted custom genre '{id}'");
+        }
+        GenresAction::Reset { id } => {
+            let restored = catalog.reset_builtin(&id)?;
+            println!("Reset built-in genre '{}'", restored.id);
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_settings(action: SettingsAction) -> anyhow::Result<()> {
+    let mut settings = AppSettings::load_default();
+    match action {
+        SettingsAction::Show => {
+            println!("language            : {}", settings.language.as_code());
+            println!("ai_retry_count      : {}", settings.ai_retry_count);
+            println!("ai_retry_backoff_ms : {}", settings.ai_retry_backoff_ms);
+            println!("github_repo         : {}", settings.github_repo);
+            println!("default_workspace   : {}", settings.default_workspace_dir);
+            println!("auto_check_updates  : {}", settings.auto_check_updates);
+        }
+        SettingsAction::Set {
+            language,
+            retry_count,
+            retry_backoff_ms,
+            github_repo,
+            workspace_dir,
+            auto_check_updates,
+        } => {
+            if let Some(lang) = language {
+                settings.language = AppLanguage::from_code(&lang)?;
+            }
+            if let Some(rc) = retry_count {
+                settings.ai_retry_count = rc;
+            }
+            if let Some(rb) = retry_backoff_ms {
+                settings.ai_retry_backoff_ms = rb;
+            }
+            if let Some(repo) = github_repo {
+                settings.github_repo = repo;
+            }
+            if let Some(ws) = workspace_dir {
+                settings.default_workspace_dir = ws;
+            }
+            if let Some(ac) = auto_check_updates {
+                settings.auto_check_updates = ac;
+            }
+            let path = settings.save_default()?;
+            println!("Saved settings -> {}", path.display());
+        }
+        SettingsAction::CheckUpdate => {
+            let check = check_for_update(&settings.github_repo).await?;
+            println!(
+                "Current: v{} | Latest: v{} | Update available: {}",
+                check.current_version, check.latest_version, check.update_available
+            );
+            if !check.release_url.is_empty() {
+                println!("Release URL: {}", check.release_url);
+            }
+            if let Some(asset) = check.asset_name {
+                println!("Asset: {asset}");
+            }
+        }
+        SettingsAction::Update => {
+            let check = check_for_update(&settings.github_repo).await?;
+            if !check.update_available {
+                println!(
+                    "Already on the latest version (v{}).",
+                    check.current_version
+                );
+                return Ok(());
+            }
+            println!(
+                "Downloading v{} ({})...",
+                check.latest_version,
+                check.asset_name.as_deref().unwrap_or("release archive")
+            );
+            let res = download_and_apply_update(&check).await?;
+            println!("{}", res.message);
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_status(settings: &AppSettings, project_dir: &Path) -> anyhow::Result<()> {
     let (db, storage, project, _, _) = load_project(project_dir).await?;
     let chapters = db.list_chapters(project.id).await?;
     let threads = db.list_all_plot_threads(project.id).await?;
     let overlaps = db.list_overlap_reports(project.id).await?;
 
-    println!("작품: {} (slug: {})", project.title, project.slug);
-    println!("경로: {}", storage.root_dir().display());
-    println!(
-        "현재 단계: {:?} | 목표 편수: {}편 | 회당 목표: {}~{}자",
-        project.current_stage,
-        project.target_chapters,
-        project.chapter_min_chars,
-        project.chapter_max_chars
-    );
-    println!(
-        "LLM: {:?} @ {} (model={}, ctx={}, ko_ratio={:.2})",
-        project.llm_provider,
-        project.llm_base_url,
-        project.llm_model,
-        project.context_limit,
-        project.ko_tokens_per_char
-    );
-    println!(
-        "회차 현황 ({}편 등록) | 복선 {}건 | 중복 리포트 {}건",
-        chapters.len(),
-        threads.len(),
-        overlaps.len()
-    );
+    if settings.language == AppLanguage::En {
+        println!(
+            "Project: {} (slug: {}, genre: {})",
+            project.title,
+            project.slug,
+            if project.genre.is_empty() {
+                "-"
+            } else {
+                &project.genre
+            }
+        );
+        println!("Path   : {}", storage.root_dir().display());
+        println!(
+            "Stage  : {:?} | Chapters: {} | Chars/ep: {}~{}",
+            project.current_stage,
+            project.target_chapters,
+            project.chapter_min_chars,
+            project.chapter_max_chars
+        );
+        println!(
+            "LLM    : {:?} @ {} (model={}, ctx={}, ko_ratio={:.2})",
+            project.llm_provider,
+            project.llm_base_url,
+            project.llm_model,
+            project.context_limit,
+            project.ko_tokens_per_char
+        );
+        println!(
+            "Episodes: {} | Plot threads: {} | Overlap reports: {}",
+            chapters.len(),
+            threads.len(),
+            overlaps.len()
+        );
+    } else {
+        println!(
+            "작품: {} (slug: {}, 장르: {})",
+            project.title,
+            project.slug,
+            if project.genre.is_empty() {
+                "-"
+            } else {
+                &project.genre
+            }
+        );
+        println!("경로: {}", storage.root_dir().display());
+        println!(
+            "현재 단계: {:?} | 목표 편수: {}편 | 회당 목표: {}~{}자",
+            project.current_stage,
+            project.target_chapters,
+            project.chapter_min_chars,
+            project.chapter_max_chars
+        );
+        println!(
+            "LLM: {:?} @ {} (model={}, ctx={}, ko_ratio={:.2})",
+            project.llm_provider,
+            project.llm_base_url,
+            project.llm_model,
+            project.context_limit,
+            project.ko_tokens_per_char
+        );
+        println!(
+            "회차 현황 ({}편 등록) | 복선 {}건 | 중복 리포트 {}건",
+            chapters.len(),
+            threads.len(),
+            overlaps.len()
+        );
+    }
     for ch in chapters {
         println!(
-            "  - {:03}편 [{}] {:?} (초안 {}자 / 퇴고 {}자)",
+            "  - {:03} [{}] {:?} (draft {} / revised {})",
             ch.chapter_number, ch.title, ch.status, ch.draft_char_count, ch.revised_char_count
         );
     }
@@ -711,7 +1178,7 @@ fn read_inline_or_file(
         (Some(text), _) => Ok(text),
         (None, Some(path)) => std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read {label} file {}", path.display())),
-        (None, None) => bail!("--{label} 또는 --{label}-file 중 하나를 입력해야 합니다."),
+        (None, None) => bail!("Either --{label} or --{label}-file must be provided."),
     }
 }
 
@@ -745,7 +1212,7 @@ fn spawn_event_printer(events: &EventBus, show_thinking: bool) -> tokio::task::J
                     retry_attempt,
                 } => {
                     eprintln!(
-                        "\n[반복 경고 {chapter_number}편-{beat_order}] (재시도 {retry_attempt}): {reason}"
+                        "\n[Repetition warning ep{chapter_number}-beat{beat_order}] (retry {retry_attempt}): {reason}"
                     );
                 }
                 PipelineEvent::ContinuationTriggered {
@@ -753,7 +1220,7 @@ fn spawn_event_printer(events: &EventBus, show_thinking: bool) -> tokio::task::J
                     beat_order,
                     reason,
                 } => {
-                    eprintln!("\n[이어쓰기 {chapter_number}편-{beat_order}] 사유: {reason}");
+                    eprintln!("\n[Continuation ep{chapter_number}-beat{beat_order}] {reason}");
                 }
                 PipelineEvent::BeatCompleted {
                     chapter_number,
@@ -762,7 +1229,7 @@ fn spawn_event_printer(events: &EventBus, show_thinking: bool) -> tokio::task::J
                     target_chars,
                 } => {
                     println!(
-                        "\n[비트 완료 {chapter_number}편-{beat_order}] {char_count}자 / 목표 {target_chars}자"
+                        "\n[Beat completed ep{chapter_number}-{beat_order}] {char_count}/{target_chars} chars"
                     );
                 }
                 PipelineEvent::ChapterMerged {
@@ -770,7 +1237,9 @@ fn spawn_event_printer(events: &EventBus, show_thinking: bool) -> tokio::task::J
                     total_chars,
                     file_path,
                 } => {
-                    println!("[초안 병합 {chapter_number}편] 총 {total_chars}자 -> {file_path}");
+                    println!(
+                        "[Draft merged ep{chapter_number}] {total_chars} chars -> {file_path}"
+                    );
                 }
                 PipelineEvent::OverlapAuditResult {
                     check_mode,
@@ -779,7 +1248,7 @@ fn spawn_event_printer(events: &EventBus, show_thinking: bool) -> tokio::task::J
                     findings_count,
                 } => {
                     println!(
-                        "[중복 감사 {check_mode} ({chapter_range}편)] 통과={passed}, 발견={findings_count}건"
+                        "[Overlap audit {check_mode} (ep {chapter_range})] passed={passed}, findings={findings_count}"
                     );
                 }
                 PipelineEvent::ProofreadPatchEvaluated {
@@ -789,18 +1258,18 @@ fn spawn_event_printer(events: &EventBus, show_thinking: bool) -> tokio::task::J
                     retention_ratio,
                 } => {
                     println!(
-                        "[퇴고 완료 {chapter_number}편] 적용={applied_count}건, 가드레일거부={rejected_count}건, 보존율={retention_ratio:.2}"
+                        "[Proofread ep{chapter_number}] applied={applied_count}, rejected={rejected_count}, retention={retention_ratio:.2}"
                     );
                 }
                 PipelineEvent::StageCompleted { stage, .. } => {
-                    println!("<== 완료: {stage}");
+                    println!("<== Completed: {stage}");
                 }
                 PipelineEvent::Error {
                     stage,
                     recoverable,
                     message,
                 } => {
-                    eprintln!("[오류 {stage} recoverable={recoverable}] {message}");
+                    eprintln!("[Error {stage} recoverable={recoverable}] {message}");
                 }
             }
         }
@@ -812,7 +1281,7 @@ fn install_ctrl_c_cancel() -> CancellationToken {
     let clone = token.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            eprintln!("\n중단 신호 수신: 현재 작업을 안전하게 중단합니다...");
+            eprintln!("\nCancellation requested: stopping active task safely...");
             clone.cancel();
         }
     });

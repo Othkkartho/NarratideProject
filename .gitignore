@@ -12,6 +12,8 @@ Cargo.lock
 
 # Generated novel projects & local outputs
 /projects
+/log/
+/config/
 
 # Environment & secrets
 .env

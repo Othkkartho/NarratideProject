@@ -3,6 +3,10 @@
 [작품 시점 및 문체 기준]
 - 시점: {{ pov }}
 - 문체 가이드: {{ style_guide }}
+{% if glossary_terms %}
+[장르 고유 용어 사전 (임의 변경 금지)]
+{{ glossary_terms }}
+{% endif %}
 
 [절대 준수 원칙 — 원문 최대 보존 (Preserve-First)]
 1. 이미 자연스럽고 괜찮은 문장은 절대 다른 말로 바꾸거나 윤문하지 마세요.

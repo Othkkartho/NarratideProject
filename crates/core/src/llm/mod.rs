@@ -3,6 +3,7 @@
 
 pub mod ollama;
 pub mod openai_compat;
+pub mod retry;
 pub mod thinking;
 pub mod watchdog;
 
@@ -15,10 +16,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{LlmProviderKind, SamplingPreset};
+use crate::config::{LlmProviderKind, SamplingPreset, MIN_CONTEXT_LIMIT};
 use crate::error::{CoreError, CoreResult};
 use crate::llm::ollama::OllamaProvider;
 use crate::llm::openai_compat::OpenAiCompatProvider;
+use crate::llm::retry::{is_retryable_llm_error, sleep_cancellable, RetryPolicy, RetryingProvider};
 use crate::llm::watchdog::{RepetitionWatchdog, WatchdogConfig, WatchdogVerdict};
 
 const MAX_STRUCTURED_RETRIES: u32 = 2;
@@ -108,7 +110,24 @@ pub struct ProviderHealth {
     pub provider: LlmProviderKind,
     pub base_url: String,
     pub available_models: Vec<String>,
+    #[serde(default)]
+    pub models: Vec<ModelInfo>,
     pub detail: String,
+}
+
+/// Origin of the resolved effective model context limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextLimitSource {
+    ApiDetected,
+    UserFallback,
+}
+
+/// Result of resolving a model's context length from the LLM API with user fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedContextLimit {
+    pub context_limit: u32,
+    pub source: ContextLimitSource,
 }
 
 /// Basic metadata for an available model reported by the server.
@@ -159,6 +178,20 @@ pub trait LlmProvider: Send + Sync {
 
     /// Lists available models exposed by the external LLM server.
     async fn list_models(&self) -> CoreResult<Vec<ModelInfo>>;
+
+    /// Returns the active transient-error retry policy for this provider.
+    fn retry_policy(&self) -> RetryPolicy {
+        RetryPolicy::none()
+    }
+
+    /// Queries the server API for `model`'s loaded/configured context length if supported.
+    async fn resolve_model_context_length(&self, model: &str) -> CoreResult<Option<u32>> {
+        let models = self.list_models().await?;
+        let needle = model.trim();
+        let exact = models.iter().find(|m| m.id == needle);
+        let ci = exact.or_else(|| models.iter().find(|m| m.id.eq_ignore_ascii_case(needle)));
+        Ok(ci.and_then(|m| m.context_length))
+    }
 }
 
 /// Generic structured-output extension trait implemented for all `LlmProvider`s.
@@ -280,17 +313,76 @@ impl<P: LlmProvider + ?Sized> LlmProviderExt for P {
     }
 }
 
-/// Instantiates a concrete `LlmProvider` for the requested backend protocol.
+/// Resolves the effective context limit for `model` via the server API when available,
+/// falling back to `user_fallback` when the server is unreachable or omits context metadata.
+pub async fn resolve_effective_context_limit(
+    provider: &dyn LlmProvider,
+    model: &str,
+    user_fallback: u32,
+    min_required: u32,
+) -> ResolvedContextLimit {
+    let floor = MIN_CONTEXT_LIMIT.max(min_required);
+    match provider.resolve_model_context_length(model).await {
+        Ok(Some(api_ctx)) if api_ctx >= floor => ResolvedContextLimit {
+            context_limit: api_ctx,
+            source: ContextLimitSource::ApiDetected,
+        },
+        Ok(Some(api_ctx)) => {
+            tracing::warn!(
+                model,
+                api_ctx,
+                floor,
+                user_fallback,
+                "API-reported context length is below required minimum; using user fallback"
+            );
+            ResolvedContextLimit {
+                context_limit: user_fallback,
+                source: ContextLimitSource::UserFallback,
+            }
+        }
+        Ok(None) => ResolvedContextLimit {
+            context_limit: user_fallback,
+            source: ContextLimitSource::UserFallback,
+        },
+        Err(err) => {
+            tracing::warn!(
+                model,
+                user_fallback,
+                error = %err,
+                "failed to detect model context length via API; using user fallback"
+            );
+            ResolvedContextLimit {
+                context_limit: user_fallback,
+                source: ContextLimitSource::UserFallback,
+            }
+        }
+    }
+}
+
+/// Instantiates a concrete `LlmProvider` with the default AI retry policy.
 pub fn create_provider(
     kind: LlmProviderKind,
     base_url: impl Into<String>,
     api_key: Option<String>,
 ) -> CoreResult<Arc<dyn LlmProvider>> {
-    match kind {
-        LlmProviderKind::OpenAiCompat => {
-            Ok(Arc::new(OpenAiCompatProvider::new(base_url, api_key)?))
-        }
-        LlmProviderKind::Ollama => Ok(Arc::new(OllamaProvider::new(base_url)?)),
+    create_provider_with_retry(kind, base_url, api_key, RetryPolicy::default())
+}
+
+/// Instantiates a concrete `LlmProvider` wrapped with `retry_policy` when `max_retries > 0`.
+pub fn create_provider_with_retry(
+    kind: LlmProviderKind,
+    base_url: impl Into<String>,
+    api_key: Option<String>,
+    retry_policy: RetryPolicy,
+) -> CoreResult<Arc<dyn LlmProvider>> {
+    let inner: Arc<dyn LlmProvider> = match kind {
+        LlmProviderKind::OpenAiCompat => Arc::new(OpenAiCompatProvider::new(base_url, api_key)?),
+        LlmProviderKind::Ollama => Arc::new(OllamaProvider::new(base_url)?),
+    };
+    if retry_policy.max_retries > 0 {
+        Ok(Arc::new(RetryingProvider::new(inner, retry_policy)))
+    } else {
+        Ok(inner)
     }
 }
 
@@ -305,8 +397,8 @@ pub struct WatchedStreamOutput {
 }
 
 /// Runs `provider.generate_stream` while feeding all non-reasoning chunks into
-/// `RepetitionWatchdog`. If a repetition loop is detected, the HTTP stream is cancelled
-/// immediately and the prose is rolled back to the last clean sentence boundary.
+/// `RepetitionWatchdog`. Retries transient stream failures up to `provider.retry_policy().max_retries`
+/// with a fresh watchdog and cancellable exponential backoff.
 pub async fn stream_with_watchdog<F>(
     provider: &dyn LlmProvider,
     req: LlmRequest,
@@ -317,85 +409,121 @@ pub async fn stream_with_watchdog<F>(
 where
     F: FnMut(&StreamChunk) + Send,
 {
-    let child_cancel = external_cancel.child_token();
-    let (tx, mut rx) = mpsc::channel::<StreamChunk>(64);
+    let policy = provider.retry_policy();
+    let total_attempts = 1 + policy.max_retries;
 
-    let stream_fut = provider.generate_stream(req, tx, child_cancel.clone());
-    let consume_fut = async {
-        let mut watchdog = RepetitionWatchdog::new(watchdog_cfg.clone());
-        let mut reasoning_watchdog = RepetitionWatchdog::new(watchdog_cfg);
-        let mut reasoning = String::new();
-        let mut reasoning_chars = 0_usize;
-        let mut abort_reason: Option<String> = None;
+    for attempt in 1..=total_attempts {
+        if external_cancel.is_cancelled() {
+            return Err(CoreError::Cancelled(
+                "LLM stream cancelled by caller".to_string(),
+            ));
+        }
 
-        while let Some(chunk) = rx.recv().await {
-            on_chunk(&chunk);
-            if abort_reason.is_some() {
-                continue;
-            }
-            if chunk.is_reasoning {
-                reasoning.push_str(&chunk.delta);
-                reasoning_chars += chunk.delta.chars().count();
-                if reasoning_chars > MAX_REASONING_CHARS {
-                    abort_reason = Some(format!(
-                        "reasoning block exceeded {MAX_REASONING_CHARS} chars safety ceiling"
-                    ));
-                    child_cancel.cancel();
-                } else if let WatchdogVerdict::RepetitionDetected { reason, .. } =
-                    reasoning_watchdog.push(&chunk.delta)
+        let child_cancel = external_cancel.child_token();
+        let (tx, mut rx) = mpsc::channel::<StreamChunk>(64);
+
+        let stream_fut = provider.generate_stream(req.clone(), tx, child_cancel.clone());
+        let consume_fut = async {
+            let mut watchdog = RepetitionWatchdog::new(watchdog_cfg.clone());
+            let mut reasoning_watchdog = RepetitionWatchdog::new(watchdog_cfg.clone());
+            let mut reasoning = String::new();
+            let mut reasoning_chars = 0_usize;
+            let mut abort_reason: Option<String> = None;
+
+            while let Some(chunk) = rx.recv().await {
+                on_chunk(&chunk);
+                if abort_reason.is_some() {
+                    continue;
+                }
+                if chunk.is_reasoning {
+                    reasoning.push_str(&chunk.delta);
+                    reasoning_chars += chunk.delta.chars().count();
+                    if reasoning_chars > MAX_REASONING_CHARS {
+                        abort_reason = Some(format!(
+                            "reasoning block exceeded {MAX_REASONING_CHARS} chars safety ceiling"
+                        ));
+                        child_cancel.cancel();
+                    } else if let WatchdogVerdict::RepetitionDetected { reason, .. } =
+                        reasoning_watchdog.push(&chunk.delta)
+                    {
+                        abort_reason = Some(format!("reasoning loop detected: {reason}"));
+                        child_cancel.cancel();
+                    }
+                    continue;
+                }
+
+                if let WatchdogVerdict::RepetitionDetected { reason, .. } =
+                    watchdog.push(&chunk.delta)
                 {
-                    abort_reason = Some(format!("reasoning loop detected: {reason}"));
+                    abort_reason = Some(reason);
                     child_cancel.cancel();
                 }
-                continue;
             }
 
-            if let WatchdogVerdict::RepetitionDetected { reason, .. } = watchdog.push(&chunk.delta)
-            {
-                abort_reason = Some(reason);
-                child_cancel.cancel();
+            (watchdog.clean_text().to_string(), reasoning, abort_reason)
+        };
+
+        let (stream_res, (prose, reasoning, abort_reason)) = tokio::join!(stream_fut, consume_fut);
+
+        let mut meta = match stream_res {
+            Ok(m) => m,
+            Err(err) => {
+                if external_cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled(
+                        "LLM stream cancelled by caller".to_string(),
+                    ));
+                }
+                if is_retryable_llm_error(&err) && attempt < total_attempts {
+                    let delay = policy.backoff_for_attempt(attempt);
+                    tracing::warn!(
+                        attempt,
+                        total_attempts,
+                        delay_ms = delay.as_millis() as u64,
+                        error = %err,
+                        "stream_with_watchdog transient failure; retrying"
+                    );
+                    sleep_cancellable(delay, &external_cancel).await?;
+                    continue;
+                }
+                if policy.max_retries > 0 && is_retryable_llm_error(&err) {
+                    tracing::error!(
+                        attempt,
+                        total_attempts,
+                        error = %err,
+                        "stream_with_watchdog failed after exhausting retries"
+                    );
+                }
+                return Err(err);
             }
+        };
+
+        if external_cancel.is_cancelled() && abort_reason.is_none() {
+            return Err(CoreError::Cancelled(
+                "LLM stream cancelled by caller".to_string(),
+            ));
         }
 
-        (watchdog.clean_text().to_string(), reasoning, abort_reason)
-    };
-
-    let (stream_res, (prose, reasoning, abort_reason)) = tokio::join!(stream_fut, consume_fut);
-
-    let mut meta = match stream_res {
-        Ok(m) => m,
-        Err(err) => {
-            if external_cancel.is_cancelled() {
-                return Err(CoreError::Cancelled(
-                    "LLM stream cancelled by caller".to_string(),
-                ));
-            }
-            return Err(err);
+        if meta.reasoning_text.is_empty() && !reasoning.is_empty() {
+            meta.reasoning_text = reasoning.clone();
         }
-    };
 
-    if external_cancel.is_cancelled() && abort_reason.is_none() {
-        return Err(CoreError::Cancelled(
-            "LLM stream cancelled by caller".to_string(),
-        ));
+        let repetition_aborted = abort_reason.is_some();
+        if repetition_aborted {
+            meta.finish_reason = "repetition_aborted".to_string();
+        }
+
+        return Ok(WatchedStreamOutput {
+            prose,
+            reasoning,
+            meta,
+            repetition_aborted,
+            abort_reason,
+        });
     }
 
-    if meta.reasoning_text.is_empty() && !reasoning.is_empty() {
-        meta.reasoning_text = reasoning.clone();
-    }
-
-    let repetition_aborted = abort_reason.is_some();
-    if repetition_aborted {
-        meta.finish_reason = "repetition_aborted".to_string();
-    }
-
-    Ok(WatchedStreamOutput {
-        prose,
-        reasoning,
-        meta,
-        repetition_aborted,
-        abort_reason,
-    })
+    Err(CoreError::LlmStream(
+        "stream_with_watchdog exhausted retry attempts".to_string(),
+    ))
 }
 
 #[cfg(test)]
@@ -482,5 +610,101 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("reasoning"));
+    }
+
+    #[tokio::test]
+    async fn resolve_effective_context_limit_prefers_api_and_falls_back_cleanly() {
+        struct MockCtxProvider {
+            reported: Option<u32>,
+            fail: bool,
+        }
+
+        #[async_trait]
+        impl LlmProvider for MockCtxProvider {
+            async fn generate_stream(
+                &self,
+                _req: LlmRequest,
+                _tx: mpsc::Sender<StreamChunk>,
+                _cancel: CancellationToken,
+            ) -> CoreResult<LlmResponseMeta> {
+                unreachable!()
+            }
+
+            async fn generate_json_raw(
+                &self,
+                _req: LlmRequest,
+                _schema_name: &str,
+                _json_schema: serde_json::Value,
+            ) -> CoreResult<(String, LlmResponseMeta)> {
+                unreachable!()
+            }
+
+            async fn health_check(&self) -> CoreResult<ProviderHealth> {
+                unreachable!()
+            }
+
+            async fn list_models(&self) -> CoreResult<Vec<ModelInfo>> {
+                if self.fail {
+                    return Err(CoreError::LlmStream("server offline".to_string()));
+                }
+                Ok(vec![ModelInfo {
+                    id: "gemma-4-31b".to_string(),
+                    owned_by: None,
+                    context_length: self.reported,
+                }])
+            }
+        }
+
+        let detected = resolve_effective_context_limit(
+            &MockCtxProvider {
+                reported: Some(32_768),
+                fail: false,
+            },
+            "gemma-4-31b",
+            24_576,
+            2_500,
+        )
+        .await;
+        assert_eq!(detected.context_limit, 32_768);
+        assert_eq!(detected.source, ContextLimitSource::ApiDetected);
+
+        let too_small = resolve_effective_context_limit(
+            &MockCtxProvider {
+                reported: Some(1_024),
+                fail: false,
+            },
+            "gemma-4-31b",
+            24_576,
+            2_500,
+        )
+        .await;
+        assert_eq!(too_small.context_limit, 24_576);
+        assert_eq!(too_small.source, ContextLimitSource::UserFallback);
+
+        let absent = resolve_effective_context_limit(
+            &MockCtxProvider {
+                reported: None,
+                fail: false,
+            },
+            "gemma-4-31b",
+            16_384,
+            2_500,
+        )
+        .await;
+        assert_eq!(absent.context_limit, 16_384);
+        assert_eq!(absent.source, ContextLimitSource::UserFallback);
+
+        let failed = resolve_effective_context_limit(
+            &MockCtxProvider {
+                reported: None,
+                fail: true,
+            },
+            "gemma-4-31b",
+            20_000,
+            2_500,
+        )
+        .await;
+        assert_eq!(failed.context_limit, 20_000);
+        assert_eq!(failed.source, ContextLimitSource::UserFallback);
     }
 }

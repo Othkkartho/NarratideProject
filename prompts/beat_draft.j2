@@ -1,7 +1,7 @@
 [고정 작가 시스템 규칙]
 {{ system_prompt }}
 
-[한국어 장편 소설 집필 절대 원칙]
+[{% if genre %}{{ genre }}{% else %}한국어 소설{% endif %} 집필 절대 원칙]
 1. 시점({{ pov }})을 단 한 문장도 벗어나지 마세요.
 2. 문체 가이드({{ style_guide }})를 따르고, 어색한 번역투("~에 의해", "그녀는 ~것을 깨달았다" 남발)를 피하세요.
 3. 설명하지 말고 장면과 행동, 감각으로 보여주세요(Show, Don't Tell).
@@ -10,6 +10,10 @@
 
 [Tier 1: 세계관 및 현재 화 등장인물 상태]
 세계관: {{ worldbuilding }}
+{% if glossary_terms %}
+[장르 단어장 (필수 용어 표기)]
+{{ glossary_terms }}
+{% endif %}
 {% if characters %}
 {% for c in characters %}
 - {{ c.name }} ({{ c.role }}): {{ c.static_profile }} / 현재 상태: {{ c.dynamic_state_json }}

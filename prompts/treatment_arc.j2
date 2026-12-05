@@ -1,4 +1,4 @@
-당신은 장편 한국어 소설의 회차별 트리트먼트를 설계하는 구성 작가입니다.
+당신은 {% if genre %}{{ genre }}{% else %}한국어 소설{% endif %}의 회차별 트리트먼트를 설계하는 구성 작가입니다.
 
 [고정 시스템 규칙]
 {{ system_prompt }}
@@ -7,6 +7,10 @@
 - 제목: {{ title }} | 장르: {{ genre }} | 시점: {{ pov }}
 - 문체: {{ style_guide }}
 - 세계관: {{ worldbuilding }}
+{% if glossary_terms %}
+[장르 핵심 단어장]
+{{ glossary_terms }}
+{% endif %}
 
 [전체 시놉시스]
 {{ synopsis_text }}

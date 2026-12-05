@@ -44,6 +44,68 @@ impl OllamaProvider {
         Ok(Self { client, base_url })
     }
 
+    async fn fetch_running_context_length(&self, model: &str) -> Option<u32> {
+        let url = format!("{}/api/ps", self.base_url);
+        let resp = self
+            .client
+            .get(&url)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let parsed: OllamaPsResponse = resp.json().await.ok()?;
+        let needle = model.trim();
+        let needle_base = needle.strip_suffix(":latest").unwrap_or(needle);
+
+        parsed
+            .models
+            .into_iter()
+            .find(|m| {
+                let cand = m.name.trim();
+                let cand_base = cand.strip_suffix(":latest").unwrap_or(cand);
+                cand.eq_ignore_ascii_case(needle) || cand_base.eq_ignore_ascii_case(needle_base)
+            })
+            .and_then(|m| m.context_length)
+            .filter(|&n| n > 0)
+    }
+
+    async fn fetch_show_context_length(&self, model: &str) -> Option<u32> {
+        let url = format!("{}/api/show", self.base_url);
+        let resp = self
+            .client
+            .post(&url)
+            .header(CONTENT_TYPE, "application/json")
+            .json(&serde_json::json!({ "name": model }))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let parsed: OllamaShowResponse = resp.json().await.ok()?;
+        if let Some(params) = parsed.parameters.as_deref() {
+            if let Some(ctx) = parse_num_ctx_from_parameters(params) {
+                return Some(ctx);
+            }
+        }
+        if let Some(info) = parsed.model_info.as_object() {
+            for (k, v) in info {
+                if k.ends_with(".context_length") || k == "context_length" {
+                    if let Some(ctx) = v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                        if ctx > 0 {
+                            return Some(ctx);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     async fn consume_ndjson_response(
         resp: reqwest::Response,
         default_model: String,
@@ -255,6 +317,41 @@ struct OllamaTagModel {
 }
 
 #[derive(Debug, Deserialize)]
+struct OllamaPsResponse {
+    #[serde(default)]
+    models: Vec<OllamaPsModel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaPsModel {
+    name: String,
+    context_length: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaShowResponse {
+    parameters: Option<String>,
+    #[serde(default)]
+    model_info: serde_json::Value,
+}
+
+fn parse_num_ctx_from_parameters(params: &str) -> Option<u32> {
+    for line in params.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(key), Some(val)) = (parts.next(), parts.next()) {
+            if key == "num_ctx" {
+                if let Ok(n) = val.parse::<u32>() {
+                    if n > 0 {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Deserialize)]
 struct OllamaChatFrame {
     model: Option<String>,
     message: Option<OllamaChatMessage>,
@@ -463,6 +560,7 @@ impl LlmProvider for OllamaProvider {
             base_url: self.base_url.clone(),
             detail: format!("connected ({} models)", ids.len()),
             available_models: ids,
+            models,
         })
     }
 
@@ -488,6 +586,13 @@ impl LlmProvider for OllamaProvider {
                 context_length: None,
             })
             .collect())
+    }
+
+    async fn resolve_model_context_length(&self, model: &str) -> CoreResult<Option<u32>> {
+        if let Some(ctx) = self.fetch_running_context_length(model).await {
+            return Ok(Some(ctx));
+        }
+        Ok(self.fetch_show_context_length(model).await)
     }
 }
 
@@ -667,5 +772,69 @@ mod tests {
             .unwrap();
         assert_eq!(out, OllamaStructOut { accepted: true });
         assert_eq!(meta.usage.unwrap().prompt_tokens, 88);
+    }
+
+    #[tokio::test]
+    async fn resolves_context_length_from_ollama_ps_and_show() {
+        // Case 1: /api/ps reports active runtime context_length
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (req_line, _) = read_http_request(&mut sock).await;
+            assert!(req_line.starts_with("GET /api/ps"));
+            let body = r#"{"models":[{"name":"gemma4:31b","context_length":24576}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let p1 = OllamaProvider::new(format!("http://{addr}")).unwrap();
+        assert_eq!(
+            p1.resolve_model_context_length("gemma4:31b").await.unwrap(),
+            Some(24_576)
+        );
+
+        // Case 2: /api/ps empty -> /api/show returns parameters num_ctx
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s1, _) = listener2.accept().await.unwrap();
+            let _ = read_http_request(&mut s1).await;
+            let b1 = r#"{"models":[]}"#;
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    b1.len(),
+                    b1
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            let (mut s2, _) = listener2.accept().await.unwrap();
+            let (req2, req2_body) = read_http_request(&mut s2).await;
+            assert!(req2.starts_with("POST /api/show"));
+            assert!(req2_body.contains("qwen3:32b"));
+            let b2 = r#"{"parameters":"temperature 0.7\nnum_ctx 32768","model_info":{"qwen3.context_length":40960}}"#;
+            s2.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    b2.len(),
+                    b2
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+        let p2 = OllamaProvider::new(format!("http://{addr2}")).unwrap();
+        assert_eq!(
+            p2.resolve_model_context_length("qwen3:32b").await.unwrap(),
+            Some(32_768)
+        );
     }
 }

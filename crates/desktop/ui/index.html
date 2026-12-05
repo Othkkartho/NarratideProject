@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="ko">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Narratide — 로컬 LLM 장편 소설 스튜디오</title>
+  <title>Narratide — Local LLM Novel Studio</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -14,34 +14,37 @@
         <div class="brand-mark">N</div>
         <div>
           <div class="brand-title">Narratide</div>
-          <div class="brand-sub">Local LLM Studio v0.2.0</div>
+          <div class="brand-sub" data-i18n="brand_sub">Local LLM Studio v0.3.0</div>
         </div>
       </div>
 
       <div class="project-selector">
-        <label for="workspace-dir-input">워크스페이스 경로</label>
+        <label for="workspace-dir-input" data-i18n="workspace_path">Workspace Path</label>
         <div class="row-gap">
           <input id="workspace-dir-input" type="text" value="./projects" />
-          <button id="btn-refresh-projects" class="btn-secondary btn-sm">새로고침</button>
+          <button id="btn-refresh-projects" class="btn-secondary btn-sm" data-i18n="btn_refresh">Refresh</button>
         </div>
-        <label for="project-select">열린 프로젝트</label>
+        <label for="project-select" data-i18n="open_project">Open Project</label>
         <select id="project-select">
-          <option value="">-- 프로젝트 선택 --</option>
+          <option value="" data-i18n="select_project_opt">-- Select Project --</option>
         </select>
       </div>
 
       <nav class="nav-steps" id="nav-steps">
-        <button class="nav-btn active" data-tab="setup">1. 주제 · 프로젝트 설정</button>
-        <button class="nav-btn" data-tab="synopsis">2. 시놉시스</button>
-        <button class="nav-btn" data-tab="treatment">3. 아크 트리트먼트 · 비트</button>
-        <button class="nav-btn" data-tab="drafting">4. 실시간 집필 스튜디오</button>
-        <button class="nav-btn" data-tab="review">5. 중복 감사 · 최소 침습 퇴고</button>
-        <button class="nav-btn" data-tab="export">6. 최종 내보내기</button>
+        <button class="nav-btn active" data-tab="setup" data-i18n="nav_setup">1. Topic · Project Setup</button>
+        <button class="nav-btn" data-tab="synopsis" data-i18n="nav_synopsis">2. Synopsis</button>
+        <button class="nav-btn" data-tab="treatment" data-i18n="nav_treatment">3. Arc Treatment · Beats</button>
+        <button class="nav-btn" data-tab="drafting" data-i18n="nav_drafting">4. Live Drafting Studio</button>
+        <button class="nav-btn" data-tab="review" data-i18n="nav_review">5. Overlap Audit · Proofread</button>
+        <button class="nav-btn" data-tab="export" data-i18n="nav_export">6. Final Export</button>
+        <div class="nav-divider"></div>
+        <button class="nav-btn" data-tab="genres" data-i18n="nav_genres">Genre Profiles · Glossary</button>
+        <button class="nav-btn" data-tab="settings" data-i18n="nav_settings">App Settings</button>
       </nav>
 
       <div class="sidebar-footer">
-        <div id="active-task-indicator" class="task-badge idle">대기 중</div>
-        <button id="btn-cancel-task" class="btn-danger btn-sm" disabled>실행 중단</button>
+        <div id="active-task-indicator" class="task-badge idle" data-i18n="idle_badge">Idle</div>
+        <button id="btn-cancel-task" class="btn-danger btn-sm" disabled data-i18n="btn_cancel">Cancel Task</button>
       </div>
     </aside>
 
@@ -49,12 +52,12 @@
     <main class="main-area">
       <header class="topbar">
         <div class="topbar-info">
-          <h1 id="header-project-title">새 프로젝트 시작 또는 선택</h1>
-          <span id="header-project-meta" class="muted">로컬 LLM API-Only (LM Studio / Ollama)</span>
+          <h1 id="header-project-title" data-i18n="header_default_title">Create or Select a Project</h1>
+          <span id="header-project-meta" class="muted" data-i18n="header_default_meta">Local LLM API-Only (LM Studio / Ollama)</span>
         </div>
         <div class="topbar-actions">
-          <span id="health-pill" class="pill pill-neutral">LLM 미확인</span>
-          <button id="btn-header-doctor" class="btn-secondary btn-sm">연결 진단 (Doctor)</button>
+          <span id="health-pill" class="pill pill-neutral" data-i18n="health_unchecked">LLM Unchecked</span>
+          <button id="btn-header-doctor" class="btn-secondary btn-sm" data-i18n="btn_doctor">Diagnostics (Doctor)</button>
         </div>
       </header>
 
@@ -64,20 +67,20 @@
       <section id="full-auto-panel" class="full-auto-panel hidden">
         <div class="full-auto-header">
           <div class="row-gap">
-            <strong>Full-Auto 진행 모니터 (1 → 6단계)</strong>
-            <span id="full-auto-status" class="pill">대기</span>
+            <strong data-i18n="auto_monitor_title">Full-Auto Progress Monitor (Stages 1 → 6)</strong>
+            <span id="full-auto-status" class="pill" data-i18n="auto_status_wait">Waiting</span>
           </div>
-          <button type="button" id="btn-close-auto-panel" class="btn-secondary btn-sm">닫기</button>
+          <button type="button" id="btn-close-auto-panel" class="btn-secondary btn-sm" data-i18n="btn_close">Close</button>
         </div>
         <div id="full-auto-stepper" class="stepper">
-          <div class="step-chip pending" data-step="identity">1. 설정·제목</div>
-          <div class="step-chip pending" data-step="synopsis">2. 시놉시스</div>
-          <div class="step-chip pending" data-step="treatment">3. 트리트먼트</div>
-          <div class="step-chip pending" data-step="drafting">4. 회차 집필</div>
-          <div class="step-chip pending" data-step="review">5. 감사·퇴고</div>
-          <div class="step-chip pending" data-step="export">6. 내보내기</div>
+          <div class="step-chip pending" data-step="identity" data-i18n="step_identity">1. Setup · Title</div>
+          <div class="step-chip pending" data-step="synopsis" data-i18n="step_synopsis">2. Synopsis</div>
+          <div class="step-chip pending" data-step="treatment" data-i18n="step_treatment">3. Treatments</div>
+          <div class="step-chip pending" data-step="drafting" data-i18n="step_drafting">4. Drafting</div>
+          <div class="step-chip pending" data-step="review" data-i18n="step_review">5. Audit · Proofread</div>
+          <div class="step-chip pending" data-step="export" data-i18n="step_export">6. Export</div>
         </div>
-        <div id="full-auto-headline" class="muted">진행 대기 중...</div>
+        <div id="full-auto-headline" class="muted" data-i18n="auto_waiting_headline">Waiting to start...</div>
         <div id="full-auto-stream-preview" class="auto-preview hidden"></div>
         <div id="full-auto-log" class="auto-log"></div>
       </section>
@@ -86,86 +89,102 @@
       <section id="tab-setup" class="tab-panel active">
         <div class="grid-2">
           <div class="card">
-            <h2>새 장편 소설 프로젝트 생성 (Stage 1)</h2>
+            <h2 data-i18n="setup_create_title">Create New Novel Project (Stage 1)</h2>
             <form id="create-project-form" class="form-stack">
               <div class="grid-2">
                 <div>
-                  <label>프로젝트 슬러그 (영문 소문자/숫자/-/_ · 비워두면 자동 생성)</label>
-                  <input id="init-slug" type="text" placeholder="비워두면 주제 기반 자동 생성" />
+                  <label data-i18n="label_slug">Project Slug (lowercase a-z/0-9/-/_ · leave blank to auto-generate)</label>
+                  <input id="init-slug" type="text" data-i18n-placeholder="ph_slug" placeholder="Auto-generated from topic if blank" />
                 </div>
                 <div>
-                  <label>소설 제목 (비워두면 자동 생성)</label>
-                  <input id="init-title" type="text" placeholder="비워두면 주제 기반 자동 생성" />
+                  <label data-i18n="label_title">Novel Title (leave blank to auto-generate)</label>
+                  <input id="init-title" type="text" data-i18n-placeholder="ph_title" placeholder="Auto-generated from topic if blank" />
                 </div>
               </div>
 
-              <label>어떤 소설을 쓰고 싶은지 주제·구상 프롬프트</label>
-              <textarea id="init-topic" rows="4" placeholder="만년설이 내리는 북부 관문에서 사라진 수비대와 봉인된 종탑의 비밀을 쫓는 판타지 미스터리" required></textarea>
+              <div>
+                <div class="row-between">
+                  <label for="init-genre" data-i18n="label_genre">Novel Genre Profile</label>
+                  <span id="init-glossary-summary" class="pill">Glossary: 0</span>
+                </div>
+                <div class="input-action-row">
+                  <select id="init-genre"></select>
+                  <button type="button" id="btn-manage-genres" class="btn-secondary btn-sm" data-i18n="btn_manage_genres">Manage Genres / Glossary</button>
+                </div>
+              </div>
 
-              <label>계속 유지될 고정 시스템 프롬프트</label>
-              <textarea id="init-system" rows="3">당신은 일관성 있는 세계관, 생동감 있는 인물, 절제된 한국어 문장을 구사하는 장편 소설가입니다. 시점을 일관되게 유지하고, 번역투와 설명조를 피하며, 장면과 행동으로 서술하세요.</textarea>
+              <label data-i18n="label_topic">Topic &amp; Story Premise Prompt</label>
+              <textarea id="init-topic" rows="4" data-i18n-placeholder="ph_topic" placeholder="A fantasy mystery at a snowbound northern gate..." required></textarea>
+
+              <label data-i18n="label_system">Persistent System Prompt (from selected genre profile)</label>
+              <textarea id="init-system" rows="3"></textarea>
 
               <div class="grid-3">
                 <div>
-                  <label>총 편수 (1~100, 권장 50)</label>
+                  <label data-i18n="label_chapters">Total Episodes (1-100)</label>
                   <input id="init-chapters" type="number" min="1" max="100" value="20" />
                 </div>
                 <div>
-                  <label>회당 최소 글자 수</label>
+                  <label data-i18n="label_min_chars">Min Chars / Episode</label>
                   <input id="init-min-chars" type="number" min="500" max="10000" value="2500" />
                 </div>
                 <div>
-                  <label>회당 최대 글자 수 (&le; 10,000)</label>
+                  <label data-i18n="label_max_chars">Max Chars / Episode (&le; 10,000)</label>
                   <input id="init-max-chars" type="number" min="500" max="10000" value="5500" />
                 </div>
               </div>
 
               <div class="grid-2">
                 <div>
-                  <label>LLM 백엔드 프로토콜</label>
+                  <label data-i18n="label_provider">LLM Backend Protocol</label>
                   <select id="init-provider">
-                    <option value="open_ai_compat" selected>LM Studio / OpenAI 호환 API</option>
-                    <option value="ollama">Ollama Native (/api/chat)</option>
+                    <option value="open_ai_compat" selected data-i18n="opt_openai">LM Studio / OpenAI-Compatible API</option>
+                    <option value="ollama" data-i18n="opt_ollama">Ollama Native (/api/chat)</option>
                   </select>
                 </div>
                 <div>
-                  <label>서버 엔드포인트 URL</label>
+                  <label data-i18n="label_base_url">Server Endpoint URL</label>
                   <input id="init-base-url" type="text" value="http://127.0.0.1:1234/v1" />
                 </div>
               </div>
 
               <div class="grid-3">
                 <div>
-                  <label>모델 프로필 (파라미터 탄력 분할)</label>
+                  <label data-i18n="label_profile">Model Profile (Chunking Tier)</label>
                   <select id="init-profile">
-                    <option value="small">Small (7B~14B / 8K~16K)</option>
-                    <option value="medium" selected>Medium (Gemma 4 31B 기본)</option>
-                    <option value="large">Large (70B+ / 32K+)</option>
+                    <option value="small" data-i18n="opt_small">Small (7B-14B / 8K-16K)</option>
+                    <option value="medium" selected data-i18n="opt_medium">Medium (Gemma 4 31B Default)</option>
+                    <option value="large" data-i18n="opt_large">Large (70B+ / 32K+)</option>
                   </select>
                 </div>
                 <div>
-                  <label>실제 컨텍스트 한계 (n_ctx)</label>
-                  <input id="init-ctx-limit" type="number" min="2048" value="24576" />
+                  <label data-i18n="label_ctx_limit">Context Limit (n_ctx)</label>
+                  <div class="input-action-row">
+                    <input id="init-ctx-limit" type="number" min="2048" value="24576" />
+                    <button type="button" id="btn-detect-ctx" class="btn-secondary btn-sm" data-i18n="btn_detect_ctx">Detect</button>
+                  </div>
+                  <div id="ctx-source-hint" class="ctx-hint" data-i18n="ctx_hint_default">Auto-detected via API on create; falls back to this value if unavailable.</div>
                 </div>
                 <div>
-                  <label>모델 ID</label>
-                  <input id="init-model" type="text" value="gemma-4-31b-jang_4m-crack" />
+                  <label data-i18n="label_model_id">Model ID</label>
+                  <input id="init-model" type="text" list="detected-models-list" value="gemma-4-31b-jang_4m-crack" />
+                  <datalist id="detected-models-list"></datalist>
                 </div>
               </div>
 
               <div class="row-gap">
-                <button type="button" id="btn-probe-models" class="btn-secondary" data-action-btn>모델 목록 불러오기</button>
-                <button type="submit" id="btn-create-project" class="btn-primary" data-action-btn>프로젝트 생성 및 초기화</button>
+                <button type="button" id="btn-probe-models" class="btn-secondary" data-action-btn data-i18n="btn_probe_models">Load Models &amp; Detect Context</button>
+                <button type="submit" id="btn-create-project" class="btn-primary" data-action-btn data-i18n="btn_create_project">Create &amp; Initialize Project</button>
               </div>
             </form>
           </div>
 
           <div class="card">
-            <h2>워크스페이스 프로젝트 &amp; 현재 상태</h2>
+            <h2 data-i18n="workspace_projects_title">Workspace Projects &amp; Status</h2>
             <div id="workspace-projects-list" class="list-box"></div>
-            <div id="project-overview-box" class="overview-box muted">프로젝트를 선택하면 상세 통계가 표시됩니다.</div>
+            <div id="project-overview-box" class="overview-box muted" data-i18n="overview_empty">Select a project to inspect detailed statistics.</div>
             <div class="toolbar" style="margin-top: 10px; margin-bottom: 0;">
-              <button type="button" id="btn-resume-full-auto" class="btn-primary btn-sm" data-action-btn disabled>선택 프로젝트 Full-Auto 실행 / 재개 (1→6)</button>
+              <button type="button" id="btn-resume-full-auto" class="btn-primary btn-sm" data-action-btn disabled data-i18n="btn_resume_full_auto">Run / Resume Full-Auto (1 → 6)</button>
             </div>
           </div>
         </div>
@@ -174,28 +193,28 @@
       <!-- Tab 2: Synopsis -->
       <section id="tab-synopsis" class="tab-panel">
         <div class="toolbar">
-          <button id="btn-run-synopsis" class="btn-primary" data-action-btn>AI 시놉시스 생성 (Stage 2)</button>
-          <button id="btn-save-sync-synopsis" class="btn-secondary" data-action-btn>편집 내용 저장</button>
-          <span class="muted">저장 경로: <code>01_synopsis/synopsis.txt</code></span>
-          <span id="synopsis-char-count" class="pill">0자</span>
+          <button id="btn-run-synopsis" class="btn-primary" data-action-btn data-i18n="btn_run_synopsis">Generate AI Synopsis (Stage 2)</button>
+          <button id="btn-save-sync-synopsis" class="btn-secondary" data-action-btn data-i18n="btn_save_synopsis">Save Edits</button>
+          <span class="muted"><span data-i18n="synopsis_path_label">Saved at:</span> <code>01_synopsis/synopsis.txt</code></span>
+          <span id="synopsis-char-count" class="pill">0</span>
         </div>
         <div class="card">
-          <h3>시놉시스 본문 (직접 편집 및 생성)</h3>
-          <textarea id="synopsis-editor" class="code-editor" rows="26" placeholder="시놉시스를 생성하거나 직접 입력하세요..."></textarea>
+          <h3 data-i18n="synopsis_editor_title">Synopsis Text (Direct Edit &amp; Generation)</h3>
+          <textarea id="synopsis-editor" class="code-editor" rows="26" data-i18n-placeholder="ph_synopsis" placeholder="Generate or write your synopsis here..."></textarea>
         </div>
       </section>
 
       <!-- Tab 3: Treatment & Beats -->
       <section id="tab-treatment" class="tab-panel">
         <div class="toolbar">
-          <button id="btn-run-treatment" class="btn-primary" data-action-btn>아크 단위 트리트먼트 생성 (Stage 3)</button>
-          <button id="btn-toggle-yaml" class="btn-secondary" data-action-btn>YAML 시퀀스 임포트</button>
-          <span class="muted">저장 경로: <code>02_treatments/treatment_full.txt</code></span>
+          <button id="btn-run-treatment" class="btn-primary" data-action-btn data-i18n="btn_run_treatment">Generate Arc Treatments (Stage 3)</button>
+          <button id="btn-toggle-yaml" class="btn-secondary" data-action-btn data-i18n="btn_toggle_yaml">Import YAML Sequences</button>
+          <span class="muted"><span data-i18n="treatment_path_label">Saved at:</span> <code>02_treatments/treatment_full.txt</code></span>
         </div>
         <div id="yaml-import-box" class="card hidden">
-          <h3>YAML 트리트먼트 / 비트 임포트</h3>
-          <textarea id="yaml-input" class="code-editor" rows="8" placeholder="chapters:&#10;  - chapter_number: 1&#10;    title: &quot;1화&quot;&#10;    target_chars: 3500&#10;    core_events: [&quot;사건 1&quot;, &quot;사건 2&quot;]"></textarea>
-          <button id="btn-submit-yaml" class="btn-primary btn-sm" data-action-btn>YAML 적용</button>
+          <h3 data-i18n="yaml_title">YAML Treatment / Beat Import</h3>
+          <textarea id="yaml-input" class="code-editor" rows="8" placeholder="chapters:&#10;  - chapter_number: 1&#10;    title: &quot;Episode 1&quot;&#10;    target_chars: 3500&#10;    core_events: [&quot;Event 1&quot;, &quot;Event 2&quot;]"></textarea>
+          <button id="btn-submit-yaml" class="btn-primary btn-sm" data-action-btn data-i18n="btn_submit_yaml">Apply YAML</button>
         </div>
         <div id="treatments-list" class="chapters-grid"></div>
       </section>
@@ -204,20 +223,20 @@
       <section id="tab-drafting" class="tab-panel">
         <div class="toolbar">
           <select id="draft-chapter-select"></select>
-          <button id="btn-draft-one" class="btn-primary" data-action-btn>선택 회차 집필 / 재개 (Resume)</button>
-          <button id="btn-draft-all" class="btn-secondary" data-action-btn>미완료 전체 순차 집필</button>
-          <label class="checkbox-inline"><input id="chk-show-thinking" type="checkbox" /> &lt;think&gt; 추론 로그 표시</label>
+          <button id="btn-draft-one" class="btn-primary" data-action-btn data-i18n="btn_draft_one">Draft / Resume Selected Episode</button>
+          <button id="btn-draft-all" class="btn-secondary" data-action-btn data-i18n="btn_draft_all">Draft All Remaining Episodes</button>
+          <label class="checkbox-inline"><input id="chk-show-thinking" type="checkbox" /> <span data-i18n="chk_show_thinking">Show &lt;think&gt; reasoning log</span></label>
         </div>
         <div class="grid-2">
           <div class="card">
-            <h3>실시간 생성 스트림</h3>
+            <h3 data-i18n="stream_title">Live Generation Stream</h3>
             <div id="draft-stream-view" class="prose-stream"></div>
             <div id="thinking-log-view" class="thinking-box hidden"></div>
           </div>
           <div class="card">
-            <h3>회차 비트 진행 상태 &amp; 저장된 초안</h3>
+            <h3 data-i18n="beats_title">Episode Beat Progress &amp; Saved Draft</h3>
             <div id="beat-status-list" class="list-box"></div>
-            <h4>저장된 초안 (<code>03_drafts/ep_NNN.txt</code>)</h4>
+            <h4><span data-i18n="saved_draft_label">Saved Draft</span> (<code>03_drafts/ep_NNN.txt</code>)</h4>
             <textarea id="saved-draft-view" class="prose-editor" rows="12" readonly></textarea>
           </div>
         </div>
@@ -227,43 +246,43 @@
       <section id="tab-review" class="tab-panel">
         <div class="grid-2">
           <div class="card">
-            <h3>Stage 5A: 교차 중복·반복 검증</h3>
+            <h3 data-i18n="audit_title">Stage 5A: Cross-Episode Overlap &amp; Repetition Audit</h3>
             <div class="toolbar">
               <select id="audit-mode-select">
-                <option value="both" selected>묶음(2~3편) + 앞/중/끝 슬라이스</option>
-                <option value="batch">2~3편 묶음 검증만</option>
-                <option value="slice">앞/중/끝 슬라이스 검증만</option>
+                <option value="both" selected data-i18n="opt_audit_both">Window (2-3 eps) + Head/Mid/Tail Slices</option>
+                <option value="batch" data-i18n="opt_audit_batch">Window (2-3 eps) Only</option>
+                <option value="slice" data-i18n="opt_audit_slice">Head/Mid/Tail Slices Only</option>
               </select>
-              <label>묶음</label>
+              <label data-i18n="label_window">Window</label>
               <input id="audit-window-input" type="number" min="2" max="3" value="3" style="width:64px" />
-              <label class="checkbox-inline"><input id="chk-audit-llm" type="checkbox" checked /> LLM 의미 검사</label>
-              <button id="btn-run-overlap" class="btn-primary btn-sm" data-action-btn>중복 검사 실행</button>
+              <label class="checkbox-inline"><input id="chk-audit-llm" type="checkbox" checked /> <span data-i18n="chk_audit_llm">LLM Semantic Check</span></label>
+              <button id="btn-run-overlap" class="btn-primary btn-sm" data-action-btn data-i18n="btn_run_overlap">Run Overlap Audit</button>
             </div>
-            <pre id="overlap-report-view" class="report-pre">중복 감사 리포트가 여기에 표시됩니다.</pre>
+            <pre id="overlap-report-view" class="report-pre" data-i18n="overlap_placeholder">Overlap audit report will appear here.</pre>
           </div>
 
           <div class="card">
-            <h3>Stage 5B: 1편씩 최소 침습 퇴고 &amp; 한글화</h3>
+            <h3 data-i18n="proof_title">Stage 5B: Episode-by-Episode Surgical Proofread</h3>
             <div class="toolbar">
               <select id="proof-chapter-select"></select>
-              <label>최소 보존율</label>
+              <label data-i18n="label_min_retention">Min Retention</label>
               <input id="proof-retention-input" type="number" step="0.05" min="0.50" max="0.95" value="0.75" style="width:76px" />
-              <button id="btn-run-proofread-one" class="btn-primary btn-sm" data-action-btn>선택 1편 퇴고</button>
-              <button id="btn-run-proofread-all" class="btn-secondary btn-sm" data-action-btn>전체 순차 퇴고</button>
+              <button id="btn-run-proofread-one" class="btn-primary btn-sm" data-action-btn data-i18n="btn_proof_one">Proofread Selected</button>
+              <button id="btn-run-proofread-all" class="btn-secondary btn-sm" data-action-btn data-i18n="btn_proof_all">Proofread All</button>
             </div>
             <div id="patch-list-view" class="list-box"></div>
           </div>
         </div>
 
         <div class="card" style="margin-top: 14px;">
-          <h3>Side-by-Side 원문 vs 퇴고본 비교</h3>
+          <h3 data-i18n="diff_title">Side-by-Side Draft vs Revised Comparison</h3>
           <div class="grid-2">
             <div>
-              <label>초안 (<code>03_drafts/</code>)</label>
+              <label><span data-i18n="diff_draft_label">Draft</span> (<code>03_drafts/</code>)</label>
               <textarea id="diff-draft-view" class="prose-editor" rows="12" readonly></textarea>
             </div>
             <div>
-              <label>퇴고본 (<code>05_revised/</code>)</label>
+              <label><span data-i18n="diff_revised_label">Revised</span> (<code>05_revised/</code>)</label>
               <textarea id="diff-revised-view" class="prose-editor" rows="12" readonly></textarea>
             </div>
           </div>
@@ -273,17 +292,143 @@
       <!-- Tab 6: Export -->
       <section id="tab-export" class="tab-panel">
         <div class="card">
-          <h2>Stage 6: 완결 원고 병합 내보내기</h2>
-          <p class="muted">퇴고가 완료된 회차는 퇴고본(<code>05_revised/</code>)을, 퇴고 전 회차는 초안(<code>03_drafts/</code>)을 병합해 <code>06_export/</code>에 저장합니다.</p>
+          <h2 data-i18n="export_title">Stage 6: Export Complete Manuscript</h2>
+          <p class="muted" data-i18n="export_desc">Merges revised episodes (05_revised/) or drafts (03_drafts/) into 06_export/.</p>
           <div class="toolbar">
             <select id="export-format-select">
-              <option value="both" selected>TXT + Markdown 모두</option>
-              <option value="txt">TXT (.txt)</option>
-              <option value="md">Markdown (.md)</option>
+              <option value="both" selected data-i18n="opt_export_both">Both TXT + Markdown</option>
+              <option value="txt" data-i18n="opt_export_txt">TXT (.txt)</option>
+              <option value="md" data-i18n="opt_export_md">Markdown (.md)</option>
             </select>
-            <button id="btn-run-export" class="btn-primary" data-action-btn>내보내기 실행</button>
+            <button id="btn-run-export" class="btn-primary" data-action-btn data-i18n="btn_run_export">Run Export</button>
           </div>
-          <pre id="export-result-view" class="report-pre">내보내기 결과가 여기에 표시됩니다.</pre>
+          <pre id="export-result-view" class="report-pre" data-i18n="export_placeholder">Export paths will appear here.</pre>
+        </div>
+      </section>
+
+      <!-- Tab 7: Genre Profiles & Glossary Manager -->
+      <section id="tab-genres" class="tab-panel">
+        <div class="grid-2">
+          <div class="card">
+            <div class="row-between">
+              <h2 data-i18n="genres_list_title">Available Genres</h2>
+              <button type="button" id="btn-new-genre" class="btn-primary btn-sm" data-i18n="btn_new_genre">+ Add Custom Genre</button>
+            </div>
+            <div id="genres-list" class="list-box" style="max-height: 620px;"></div>
+          </div>
+
+          <div class="card">
+            <h2 data-i18n="genres_editor_title">Genre Profile, System Prompt &amp; Glossary File</h2>
+            <form id="genre-editor-form" class="form-stack">
+              <div class="grid-2">
+                <div>
+                  <label data-i18n="label_genre_id">Genre ID (ASCII slug)</label>
+                  <input id="genre-id-input" type="text" required />
+                </div>
+                <div>
+                  <label data-i18n="label_genre_builtin">Type</label>
+                  <input id="genre-type-input" type="text" readonly />
+                </div>
+              </div>
+              <div class="grid-2">
+                <div>
+                  <label data-i18n="label_genre_name_en">Display Name (English)</label>
+                  <input id="genre-name-en-input" type="text" required />
+                </div>
+                <div>
+                  <label data-i18n="label_genre_name_ko">Display Name (Korean)</label>
+                  <input id="genre-name-ko-input" type="text" required />
+                </div>
+              </div>
+              <label data-i18n="label_genre_desc">Description</label>
+              <input id="genre-desc-input" type="text" />
+
+              <label data-i18n="label_genre_prompt">Genre System Prompt Profile</label>
+              <textarea id="genre-prompt-input" rows="5" required></textarea>
+
+              <div class="row-between">
+                <label data-i18n="label_genre_glossary_content">Glossary Terms (term: description per line)</label>
+                <span id="genre-glossary-path" class="muted" style="font-size:11px;"></span>
+              </div>
+              <textarea id="genre-glossary-input" class="code-editor" rows="9"></textarea>
+
+              <div class="row-gap">
+                <button type="submit" id="btn-save-genre" class="btn-primary" data-i18n="btn_save_genre">Save Genre &amp; Glossary</button>
+                <button type="button" id="btn-reset-genre" class="btn-secondary" data-i18n="btn_reset_genre">Reset Built-in Default</button>
+                <button type="button" id="btn-delete-genre" class="btn-danger" data-i18n="btn_delete_genre">Delete Custom Genre</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 8: App Settings & Updater -->
+      <section id="tab-settings" class="tab-panel">
+        <div class="grid-2">
+          <div class="card">
+            <h2 data-i18n="settings_general_title">General &amp; AI Retry Settings</h2>
+            <form id="app-settings-form" class="form-stack">
+              <label data-i18n="label_language">Interface Language</label>
+              <select id="setting-language">
+                <option value="en" data-i18n="opt_lang_en">English (Default)</option>
+                <option value="ko" data-i18n="opt_lang_ko">한국어 (Korean)</option>
+              </select>
+
+              <label data-i18n="label_default_ws">Default Workspace Directory</label>
+              <input id="setting-workspace-dir" type="text" value="./projects" required />
+
+              <div class="grid-2">
+                <div>
+                  <label data-i18n="label_retry_count">AI Error Retry Count (0-10)</label>
+                  <input id="setting-retry-count" type="number" min="0" max="10" value="3" />
+                </div>
+                <div>
+                  <label data-i18n="label_retry_backoff">Initial Retry Backoff (ms)</label>
+                  <input id="setting-retry-backoff" type="number" min="100" max="60000" value="1500" />
+                </div>
+              </div>
+
+              <div class="row-gap">
+                <button type="submit" id="btn-save-settings" class="btn-primary" data-i18n="btn_save_settings">Save Settings</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card">
+            <h2 data-i18n="settings_update_title">Software Updates (GitHub Releases)</h2>
+            <div class="form-stack">
+              <div class="grid-2">
+                <div>
+                  <label data-i18n="label_current_version">Current Version</label>
+                  <input id="setting-current-version" type="text" value="v0.3.0" readonly />
+                </div>
+                <div>
+                  <label data-i18n="label_github_repo">GitHub Repository (owner/repo)</label>
+                  <input id="setting-github-repo" type="text" value="Othkkartho/NarratideProject" />
+                </div>
+              </div>
+              <label class="checkbox-inline">
+                <input id="setting-auto-check" type="checkbox" />
+                <span data-i18n="chk_auto_check_updates">Check for updates automatically on startup</span>
+              </label>
+              <div class="row-gap">
+                <button type="button" id="btn-check-update" class="btn-secondary" data-i18n="btn_check_update">Check for Updates</button>
+                <button type="button" id="btn-apply-update" class="btn-primary" disabled data-i18n="btn_apply_update">Download &amp; Install Update</button>
+              </div>
+              <pre id="update-status-box" class="report-pre" style="max-height: 220px;" data-i18n="update_idle_msg">Click 'Check for Updates' to query GitHub Releases.</pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top: 14px;">
+          <div class="row-between">
+            <h2 data-i18n="settings_logs_title">Error Logs (./log/)</h2>
+            <div class="row-gap">
+              <span id="error-log-dir" class="muted" style="font-size:12px;"></span>
+              <button type="button" id="btn-refresh-logs" class="btn-secondary btn-sm" data-i18n="btn_refresh_logs">Refresh Logs</button>
+            </div>
+          </div>
+          <pre id="error-log-preview" class="report-pre" style="max-height: 240px;">No error logs recorded yet.</pre>
         </div>
       </section>
     </main>
@@ -292,20 +437,20 @@
   <!-- Stage 1 Execution Mode Choice Modal -->
   <div id="creation-mode-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
-      <h3>프로젝트 생성 및 실행 방식 선택</h3>
+      <h3 data-i18n="modal_title">Choose Execution Mode</h3>
       <p id="modal-creation-summary" class="muted"></p>
       <div class="mode-choices">
         <button type="button" id="btn-mode-full-auto" class="mode-choice mode-choice-primary">
-          <strong>Full-Auto 자동 진행 (1 → 6단계)</strong>
-          <span>제목/슬러그 자동 생성(미입력 시) → 시놉시스 → 트리트먼트 → 회차 집필 → 중복 감사/퇴고 → 내보내기까지 순서대로 자동 실행합니다. 실행 중에는 진행 상황을 실시간으로 확인할 수 있습니다.</span>
+          <strong data-i18n="btn_mode_auto_title">Full-Auto Execution (Stages 1 → 6)</strong>
+          <span data-i18n="btn_mode_auto_desc">Automatically runs title/slug generation (if blank), synopsis, arc treatments, beat drafting, overlap audit/proofreading, and final export with live progress monitoring.</span>
         </button>
         <button type="button" id="btn-mode-manual" class="mode-choice">
-          <strong>단계별 수동 진행 (기존 방식)</strong>
-          <span>프로젝트만 초기화한 뒤 2단계(시놉시스)로 이동하여 각 단계를 직접 확인·편집하며 실행합니다.</span>
+          <strong data-i18n="btn_mode_manual_title">Step-by-Step Manual Mode</strong>
+          <span data-i18n="btn_mode_manual_desc">Initializes the project and jumps to Stage 2 (Synopsis) so you can inspect and edit every stage manually.</span>
         </button>
       </div>
       <div class="modal-footer">
-        <button type="button" id="btn-mode-cancel" class="btn-secondary btn-sm">취소</button>
+        <button type="button" id="btn-mode-cancel" class="btn-secondary btn-sm" data-i18n="btn_close">Close</button>
       </div>
     </div>
   </div>

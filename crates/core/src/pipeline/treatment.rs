@@ -14,6 +14,7 @@ use crate::db::models::{
 };
 use crate::error::{CoreError, CoreResult};
 use crate::events::PipelineEvent;
+use crate::genre::format_glossary_for_prompt;
 use crate::llm::{ChatMessage, LlmProviderExt, LlmRequest};
 use crate::pipeline::PipelineContext;
 
@@ -117,6 +118,9 @@ pub async fn generate_treatments_cancellable(
     let mut full_treatment_doc = String::new();
     let mut saved_chapters = Vec::new();
 
+    let raw_glossary = ctx.storage.read_glossary();
+    let glossary_terms = format_glossary_for_prompt(&raw_glossary, 60);
+
     let mut start = 1_i64;
     while start <= project.target_chapters {
         if cancel.is_cancelled() {
@@ -136,6 +140,7 @@ pub async fn generate_treatments_cancellable(
                 "style_guide": project.style_guide,
                 "worldbuilding": project.worldbuilding,
                 "synopsis_text": project.synopsis_text,
+                "glossary_terms": glossary_terms,
                 "characters": characters.iter().map(|c| json!({
                     "name": c.name,
                     "role": c.role,

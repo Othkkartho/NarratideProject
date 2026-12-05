@@ -78,6 +78,17 @@ impl EventBus {
 
     /// Emits an event to all active subscribers. Returns the number of receivers notified.
     pub fn emit(&self, event: PipelineEvent) -> usize {
+        if let PipelineEvent::Error {
+            stage,
+            recoverable,
+            message,
+        } = &event
+        {
+            crate::logging::log_error(
+                &format!("pipeline:{stage}"),
+                &format!("recoverable={recoverable} {message}"),
+            );
+        }
         self.sender.send(event).unwrap_or(0)
     }
 
