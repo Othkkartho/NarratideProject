@@ -515,3 +515,40 @@ button:disabled {
   display: flex;
   justify-content: flex-end;
 }
+
+.nav-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 0;
+}
+
+.row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.input-action-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.input-action-row > input,
+.input-action-row > select {
+  flex: 1;
+  min-width: 0;
+}
+
+.ctx-hint {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.genre-item-active {
+  border-color: var(--accent) !important;
+  background: rgba(59, 130, 246, 0.14) !important;
+}
