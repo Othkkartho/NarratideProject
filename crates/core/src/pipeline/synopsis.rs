@@ -3,8 +3,9 @@
 use std::path::Path;
 
 use schemars::JsonSchema;
+use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{validate_slug, ModelProfile, ProjectConfig, SamplingPreset};
@@ -18,7 +19,7 @@ use crate::events::PipelineEvent;
 use crate::genre::format_glossary_for_prompt;
 use crate::llm::watchdog::WatchdogConfig;
 use crate::llm::{stream_with_watchdog, ChatMessage, LlmProvider, LlmProviderExt, LlmRequest};
-use crate::pipeline::{strip_markdown_formatting, PipelineContext};
+use crate::pipeline::{parse_plot_thread_values, strip_markdown_formatting, PipelineContext};
 use crate::prompt::PromptEngine;
 use crate::storage::ProjectStorage;
 
@@ -235,6 +236,19 @@ pub async fn resolve_project_identity(
     Ok(GeneratedProjectIdentity { title, slug })
 }
 
+fn deserialize_extracted_plot_threads<'de, D>(
+    deserializer: D,
+) -> Result<Vec<ExtractedPlotThread>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(parse_plot_thread_values(val)
+        .into_iter()
+        .map(|(title, description)| ExtractedPlotThread { title, description })
+        .collect())
+}
+
 /// Structured synopsis entity payload extracted via `synopsis_extract.j2`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SynopsisExtraction {
@@ -243,7 +257,7 @@ pub struct SynopsisExtraction {
     pub style_guide: String,
     pub worldbuilding: String,
     pub characters: Vec<ExtractedCharacter>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_extracted_plot_threads")]
     pub initial_plot_threads: Vec<ExtractedPlotThread>,
 }
 
@@ -1034,5 +1048,24 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(saved.genre, "무협지");
+    }
+
+    #[test]
+    fn synopsis_extraction_tolerates_korean_sentence_plot_threads() {
+        let sentence = "냉혹하게 변하는 서희의 심리적 변화가 가져올 향후 행동 양식";
+        let raw = serde_json::json!({
+            "genre": "현대 로맨스",
+            "pov": "3인칭 제한",
+            "style_guide": "건조한 심리 묘사",
+            "worldbuilding": "서울 도심 대기업",
+            "characters": [],
+            "initial_plot_threads": [sentence, "~"]
+        })
+        .to_string();
+
+        let parsed: SynopsisExtraction = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.initial_plot_threads.len(), 1);
+        assert_eq!(parsed.initial_plot_threads[0].description, sentence);
+        assert!(parsed.initial_plot_threads[0].title.ends_with('…'));
     }
 }

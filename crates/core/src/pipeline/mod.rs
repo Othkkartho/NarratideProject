@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::db::Database;
 use crate::events::EventBus;
@@ -26,6 +27,139 @@ where
     T: Deserialize<'de>,
 {
     Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Returns `true` when `s` is empty or a common LLM placeholder (`~`, `-`, `없음`, `none`, `null`).
+pub(crate) fn is_placeholder_text(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    matches!(
+        trimmed,
+        "~" | "-" | "--" | "---" | "없음" | "해당 없음" | "해당없음"
+    ) || matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "none" | "null" | "n/a" | "na"
+    )
+}
+
+/// Derives a concise title from a longer plain-text sentence without slicing words mid-syllable.
+pub(crate) fn summarize_plot_thread_title(clean_text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = clean_text.chars().collect();
+    if chars.len() <= max_chars {
+        return clean_text.to_string();
+    }
+    let limit = max_chars.min(chars.len());
+    if let Some(space_idx) = chars[..limit].iter().rposition(|c| c.is_whitespace()) {
+        if space_idx >= 4 {
+            let prefix: String = chars[..space_idx].iter().collect();
+            let trimmed = prefix
+                .trim_end()
+                .trim_end_matches([':', ',', '-', '·', '—'])
+                .trim_end();
+            if !trimmed.is_empty() {
+                return format!("{trimmed}…");
+            }
+        }
+    }
+    let fallback_len = max_chars.saturating_sub(1).max(1).min(chars.len());
+    let prefix: String = chars[..fallback_len].iter().collect();
+    format!("{prefix}…")
+}
+
+/// Parses a string-valued plot thread (either `"title: description"` or a descriptive sentence)
+/// into `(title, description)`, filtering out placeholders and stripping Markdown.
+pub(crate) fn parse_plot_thread_string(raw: &str) -> Option<(String, String)> {
+    let stripped = strip_markdown_formatting(raw);
+    let trimmed = stripped.trim();
+    if is_placeholder_text(trimmed) {
+        return None;
+    }
+    let clean = trimmed.trim_start_matches(['-', '•']).trim();
+    if is_placeholder_text(clean) {
+        return None;
+    }
+    if let Some((left, right)) = clean
+        .split_once(':')
+        .or_else(|| clean.split_once('：'))
+        .or_else(|| clean.split_once(" - "))
+    {
+        let title = left.trim();
+        let desc = right.trim();
+        if is_placeholder_text(title) {
+            return None;
+        }
+        return Some((
+            title.to_string(),
+            if is_placeholder_text(desc) {
+                title.to_string()
+            } else {
+                desc.to_string()
+            },
+        ));
+    }
+    let title = summarize_plot_thread_title(clean, 32);
+    Some((title, clean.to_string()))
+}
+
+/// Parses plot thread entries from flexible JSON (`Vec<Object | String>`, single `Object`, or `String`)
+/// into sanitized `(title, description)` pairs.
+pub(crate) fn parse_plot_thread_values(val: Option<Value>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let items = match val {
+        Some(Value::Array(arr)) => arr,
+        Some(other @ (Value::Object(_) | Value::String(_))) => vec![other],
+        _ => return out,
+    };
+
+    for item in items {
+        match item {
+            Value::String(s) => {
+                if let Some(pair) = parse_plot_thread_string(&s) {
+                    out.push(pair);
+                }
+            }
+            Value::Object(map) => {
+                let raw_title = map
+                    .get("title")
+                    .or_else(|| map.get("name"))
+                    .or_else(|| map.get("thread"))
+                    .or_else(|| map.get("subject"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let title = strip_markdown_formatting(raw_title).trim().to_string();
+
+                let raw_desc = map
+                    .get("description")
+                    .or_else(|| map.get("detail"))
+                    .or_else(|| map.get("summary"))
+                    .or_else(|| map.get("content"))
+                    .or_else(|| map.get("event"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let desc = strip_markdown_formatting(raw_desc).trim().to_string();
+
+                if is_placeholder_text(&title) {
+                    if !is_placeholder_text(&desc) {
+                        if let Some(pair) = parse_plot_thread_string(&desc) {
+                            out.push(pair);
+                        }
+                    }
+                    continue;
+                }
+
+                let final_desc = if is_placeholder_text(&desc) {
+                    title.clone()
+                } else {
+                    desc
+                };
+                out.push((title, final_desc));
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Shared dependencies injected into all pipeline stages.

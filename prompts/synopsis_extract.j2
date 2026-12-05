@@ -4,12 +4,12 @@
 {{ synopsis_text }}
 
 [추출 지시]
-- 각 텍스트 필드는 1~2문장 이내로 핵심만 간결하게 요약하고, characters는 주요 인물 최대 4명 이내로 추출하세요.
+- 각 텍스트 필드는 마크다운 기호(`#`, `*`, `**`, `---`, `` ` ``) 없이 순수 평문 텍스트 1~2문장 이내로 간결하게 요약하고, characters는 주요 인물 최대 4명 이내로 추출하세요.
 - genre: 작품 장르
 - pov: 시점 규칙 요약
 - style_guide: 문체 가이드 요약
 - worldbuilding: 배경 및 세계관 핵심 요약
-- characters: 주요 등장인물 목록 (name, role, static_profile, initial_location, initial_condition, initial_inventory, initial_goal)
-- initial_plot_threads: 시놉시스에 제시된 핵심 복선/갈등 목록 (title, description)
+- characters: 주요 등장인물 객체 배열 (name, role, static_profile, initial_location, initial_condition, initial_inventory, initial_goal)
+- initial_plot_threads: 시놉시스에 제시된 핵심 복선/갈등 객체 배열. 반드시 `[{"title": "짧은 복선 제목", "description": "복선 설명"}]` 형태의 JSON 객체로만 작성하고, 문장 문자열만 넣지 마세요.
 
-반드시 유효한 JSON 객체만 출력하세요.
+마크다운 코드 펜스나 설명 없이 반드시 유효한 JSON 객체만 출력하세요.
