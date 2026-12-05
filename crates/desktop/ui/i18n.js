@@ -1,7 +1,7 @@
 export const TRANSLATIONS = {
   en: {
     app_title: "Narratide — Local LLM Novel Studio",
-    brand_sub: "Local LLM Studio v0.3.1",
+    brand_sub: "Local LLM Studio v0.3.2",
     workspace_path: "Workspace Path",
     btn_refresh: "Refresh",
     open_project: "Open Project",
@@ -113,10 +113,8 @@ export const TRANSLATIONS = {
     btn_override_patch: "Manually Approve & Apply",
 
     export_title: "Stage 6: Export Complete Manuscript",
-    export_desc: "Merges revised episodes (05_revised/) or drafts (03_drafts/) into 06_export/.",
-    opt_export_both: "Both TXT + Markdown",
-    opt_export_txt: "TXT (.txt)",
-    opt_export_md: "Markdown (.md)",
+    export_desc: "Merges revised episodes (05_revised/) or drafts (03_drafts/) into a plain-text .txt file in 06_export/.",
+    opt_export_txt: "Plain Text (.txt)",
     btn_run_export: "Run Export",
     export_placeholder: "Export paths will appear here.",
 
@@ -180,7 +178,7 @@ export const TRANSLATIONS = {
   },
   ko: {
     app_title: "Narratide — 로컬 LLM 소설 스튜디오",
-    brand_sub: "Local LLM Studio v0.3.1",
+    brand_sub: "Local LLM Studio v0.3.2",
     workspace_path: "워크스페이스 경로",
     btn_refresh: "새로고침",
     open_project: "열린 프로젝트",
@@ -292,10 +290,8 @@ export const TRANSLATIONS = {
     btn_override_patch: "가드레일 예외 수동 승인 적용",
 
     export_title: "Stage 6: 완결 원고 병합 내보내기",
-    export_desc: "퇴고가 완료된 회차는 퇴고본(05_revised/)을, 퇴고 전 회차는 초안(03_drafts/)을 병합해 06_export/에 저장합니다.",
-    opt_export_both: "TXT + Markdown 모두",
-    opt_export_txt: "TXT (.txt)",
-    opt_export_md: "Markdown (.md)",
+    export_desc: "퇴고가 완료된 회차는 퇴고본(05_revised/)을, 퇴고 전 회차는 초안(03_drafts/)을 병합해 순수 텍스트(.txt)로 06_export/에 저장합니다.",
+    opt_export_txt: "텍스트 (.txt)",
     btn_run_export: "내보내기 실행",
     export_placeholder: "내보내기 결과가 여기에 표시됩니다.",
 

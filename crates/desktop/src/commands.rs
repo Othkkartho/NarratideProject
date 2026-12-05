@@ -977,27 +977,11 @@ pub(crate) async fn override_revision_patch_inner(
 
 pub(crate) async fn run_export_inner(
     project_dir: &Path,
-    format: &str,
+    _format: &str,
 ) -> anyhow::Result<Vec<String>> {
     let (db, storage, project, _) = load_project_bundle(project_dir).await?;
-    let mut paths = Vec::new();
-    match format {
-        "txt" => {
-            let p = export_project(&db, &storage, project.id, ExportFormat::Txt).await?;
-            paths.push(p.display().to_string());
-        }
-        "md" => {
-            let p = export_project(&db, &storage, project.id, ExportFormat::Markdown).await?;
-            paths.push(p.display().to_string());
-        }
-        _ => {
-            let p1 = export_project(&db, &storage, project.id, ExportFormat::Txt).await?;
-            let p2 = export_project(&db, &storage, project.id, ExportFormat::Markdown).await?;
-            paths.push(p1.display().to_string());
-            paths.push(p2.display().to_string());
-        }
-    }
-    Ok(paths)
+    let p = export_project(&db, &storage, project.id, ExportFormat::Txt).await?;
+    Ok(vec![p.display().to_string()])
 }
 
 async fn load_project_bundle(
