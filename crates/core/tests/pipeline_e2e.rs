@@ -271,6 +271,9 @@ impl LlmProvider for MockNovelLlm {
                 id: "mock-gemma4-31b".to_string(),
                 owned_by: Some("mock".to_string()),
                 context_length: Some(24_576),
+                parameter_billions: Some(31.0),
+                parameter_source: None,
+                is_loaded: true,
             }],
             detail: "mock ok".to_string(),
         })
@@ -281,6 +284,9 @@ impl LlmProvider for MockNovelLlm {
             id: "mock-gemma4-31b".to_string(),
             owned_by: Some("mock".to_string()),
             context_length: Some(24_576),
+            parameter_billions: Some(31.0),
+            parameter_source: None,
+            is_loaded: true,
         }])
     }
 }
@@ -636,6 +642,80 @@ async fn full_auto_with_auto_title_slug_e2e() {
     for p in &auto_res.exported_paths {
         assert!(std::path::Path::new(p).is_file());
     }
+}
+
+#[tokio::test]
+async fn full_auto_respects_stage_range_and_skips_disabled_review_stages() {
+    let ws = tempdir().unwrap();
+    let prompts = PromptEngine::new();
+    let events = EventBus::default();
+    let mock = MockNovelLlm::default();
+
+    let mut config = ProjectConfig::default_gemma4_31b("range-skip-test", "범위 테스트");
+    config.target_chapters = 2;
+    config.chapter_min_chars = 2500;
+    config.chapter_max_chars = 3500;
+    config.model_profile = ModelProfile::small();
+
+    let project_dir = ws.path().join(&config.slug);
+    let storage = ProjectStorage::new(&project_dir);
+    let db = Database::connect(&storage.db_path()).await.unwrap();
+    let project = create_project_workspace(&db, &storage, &config, "북부 성채 이야기", "작가 규칙")
+        .await
+        .unwrap();
+
+    let ctx = PipelineContext {
+        db: &db,
+        storage: &storage,
+        provider: &mock,
+        prompts: &prompts,
+        events: &events,
+    };
+
+    // Part A: Run Stages 2..=4 only (stop after drafting).
+    let cfg_partial = FullAutoConfig {
+        start_stage: 2,
+        end_stage: 4,
+        ..Default::default()
+    };
+    let res_partial =
+        run_full_auto_pipeline(&ctx, project.id, &cfg_partial, CancellationToken::new())
+            .await
+            .unwrap();
+    assert_eq!(res_partial.chapters_drafted, 2);
+    assert_eq!(res_partial.chapters_proofread, 0);
+    assert!(res_partial.exported_paths.is_empty());
+    assert!(res_partial
+        .skipped_stages
+        .contains(&"overlap_audit".to_string()));
+    assert!(res_partial
+        .skipped_stages
+        .contains(&"proofread".to_string()));
+    assert!(res_partial.skipped_stages.contains(&"export".to_string()));
+
+    // Part B: Run Stages 5..=6 with Stage 5 audit & proofread disabled -> exports drafts directly.
+    let cfg_export_only = FullAutoConfig {
+        start_stage: 5,
+        end_stage: 6,
+        include_overlap_audit: false,
+        include_proofread: false,
+        export_txt: true,
+        ..Default::default()
+    };
+    let res_export =
+        run_full_auto_pipeline(&ctx, project.id, &cfg_export_only, CancellationToken::new())
+            .await
+            .unwrap();
+    assert_eq!(res_export.chapters_proofread, 0);
+    assert_eq!(res_export.exported_paths.len(), 1);
+    assert!(res_export
+        .skipped_stages
+        .contains(&"overlap_audit".to_string()));
+    assert!(res_export.skipped_stages.contains(&"proofread".to_string()));
+    assert_eq!(
+        db.get_project(project.id).await.unwrap().current_stage,
+        ProjectStage::Completed
+    );
 }
 
 #[tokio::test]

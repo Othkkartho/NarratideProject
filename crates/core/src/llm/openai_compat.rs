@@ -13,8 +13,9 @@ use crate::config::LlmProviderKind;
 use crate::error::{CoreError, CoreResult};
 use crate::llm::thinking::{detect_json_runaway, strip_thinking_blocks, ThinkingStreamSplitter};
 use crate::llm::{
-    ChatMessage, LlmProvider, LlmRequest, LlmResponseMeta, ModelInfo, ProviderHealth, StreamChunk,
-    TokenUsage,
+    resolve_effective_context_limit, resolve_param_billions_with_priority, ChatMessage,
+    DetectedModelSpec, LlmProvider, LlmRequest, LlmResponseMeta, ModelInfo, ParameterSizeSource,
+    ProviderHealth, StreamChunk, TokenUsage,
 };
 
 /// LM Studio / OpenAI-compatible HTTP client.
@@ -27,7 +28,6 @@ pub struct OpenAiCompatProvider {
 
 const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const POST_FINISH_DONE_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_JSON_REASONING_CHARS: usize = 6_000;
 
 impl OpenAiCompatProvider {
     /// Creates a provider pointing at `base_url` (typically `http://127.0.0.1:1234/v1`).
@@ -63,7 +63,22 @@ impl OpenAiCompatProvider {
         self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url)
     }
 
-    async fn fetch_lmstudio_native_context(&self, model: &str) -> Option<u32> {
+    async fn fetch_v1_models_only(&self) -> CoreResult<Vec<ModelEntry>> {
+        let url = format!("{}/models", self.base_url);
+        let resp = self.apply_auth(self.client.get(&url)).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(CoreError::LlmApi {
+                status: status.as_u16(),
+                body: err_body,
+            });
+        }
+        let parsed: ModelsListResponse = resp.json().await?;
+        Ok(parsed.data)
+    }
+
+    async fn fetch_lmstudio_native_models(&self) -> Option<Vec<ModelEntry>> {
         let url = format!("{}/api/v0/models", self.server_origin());
         let resp = self
             .apply_auth(self.client.get(&url))
@@ -75,13 +90,16 @@ impl OpenAiCompatProvider {
             return None;
         }
         let parsed: ModelsListResponse = resp.json().await.ok()?;
+        Some(parsed.data)
+    }
+
+    async fn fetch_lmstudio_native_context(&self, model: &str) -> Option<u32> {
+        let entries = self.fetch_lmstudio_native_models().await?;
         let needle = model.trim();
-        let entry = parsed.data.iter().find(|m| m.id == needle).or_else(|| {
-            parsed
-                .data
-                .iter()
-                .find(|m| m.id.eq_ignore_ascii_case(needle))
-        })?;
+        let entry = entries
+            .iter()
+            .find(|m| m.id == needle)
+            .or_else(|| entries.iter().find(|m| m.id.eq_ignore_ascii_case(needle)))?;
         entry.effective_context_length()
     }
 
@@ -108,6 +126,7 @@ impl OpenAiCompatProvider {
         default_model: String,
         started: Instant,
         tx: Option<mpsc::Sender<StreamChunk>>,
+        max_json_reasoning_chars: usize,
         cancel: CancellationToken,
     ) -> CoreResult<(String, LlmResponseMeta)> {
         let mut byte_stream = resp.bytes_stream();
@@ -206,7 +225,7 @@ impl OpenAiCompatProvider {
                                             is_reasoning: true,
                                         })
                                         .await;
-                                } else if reasoning_acc.chars().count() > MAX_JSON_REASONING_CHARS
+                                } else if reasoning_acc.chars().count() > max_json_reasoning_chars
                                     || detect_json_runaway(&reasoning_acc).is_some()
                                 {
                                     tracing::warn!("aborting runaway reasoning in JSON SSE stream");
@@ -231,7 +250,7 @@ impl OpenAiCompatProvider {
                                         break 'outer;
                                     }
                                 } else if sc.is_reasoning {
-                                    if reasoning_acc.chars().count() > MAX_JSON_REASONING_CHARS
+                                    if reasoning_acc.chars().count() > max_json_reasoning_chars
                                         || detect_json_runaway(&reasoning_acc).is_some()
                                     {
                                         tracing::warn!(
@@ -351,6 +370,16 @@ struct ModelEntry {
     max_model_len: Option<u32>,
     max_context_length: Option<u32>,
     n_ctx: Option<u32>,
+    state: Option<String>,
+    params_string: Option<String>,
+    parameter_size: Option<String>,
+    n_params: Option<u64>,
+    meta: Option<LlamaCppModelMeta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlamaCppModelMeta {
+    n_params: Option<u64>,
 }
 
 impl ModelEntry {
@@ -365,6 +394,17 @@ impl ModelEntry {
         .into_iter()
         .flatten()
         .find(|&n| n > 0)
+    }
+
+    fn effective_param_billions(&self) -> (Option<f64>, Option<ParameterSizeSource>) {
+        let api_str = self
+            .params_string
+            .as_deref()
+            .or(self.parameter_size.as_deref());
+        let n_params = self
+            .n_params
+            .or_else(|| self.meta.as_ref().and_then(|m| m.n_params));
+        resolve_param_billions_with_priority(api_str, n_params, &self.id)
     }
 }
 
@@ -449,7 +489,12 @@ impl LlmProvider for OpenAiCompatProvider {
         let url = format!("{}/chat/completions", self.base_url);
 
         let (reasoning_effort, chat_template_kwargs) = if req.sampling.enable_thinking {
-            (None, None)
+            (
+                req.sampling.reasoning_effort_hint(),
+                Some(ChatTemplateKwargs {
+                    enable_thinking: true,
+                }),
+            )
         } else {
             (
                 Some("none"),
@@ -458,6 +503,7 @@ impl LlmProvider for OpenAiCompatProvider {
                 }),
             )
         };
+        let max_reasoning = req.sampling.max_reasoning_chars_ceiling();
 
         let body = OpenAiChatRequest {
             model: &req.model,
@@ -507,7 +553,8 @@ impl LlmProvider for OpenAiCompatProvider {
         }
 
         let (_, meta) =
-            Self::consume_sse_response(resp, req.model, started, Some(tx), cancel).await?;
+            Self::consume_sse_response(resp, req.model, started, Some(tx), max_reasoning, cancel)
+                .await?;
         Ok(meta)
     }
 
@@ -532,7 +579,12 @@ impl LlmProvider for OpenAiCompatProvider {
         let url = format!("{}/chat/completions", self.base_url);
 
         let (reasoning_effort, chat_template_kwargs) = if req.sampling.enable_thinking {
-            (None, None)
+            (
+                req.sampling.reasoning_effort_hint(),
+                Some(ChatTemplateKwargs {
+                    enable_thinking: true,
+                }),
+            )
         } else {
             (
                 Some("none"),
@@ -541,6 +593,7 @@ impl LlmProvider for OpenAiCompatProvider {
                 }),
             )
         };
+        let max_reasoning = req.sampling.max_reasoning_chars_ceiling();
 
         let body = OpenAiChatRequest {
             model: &req.model,
@@ -600,7 +653,8 @@ impl LlmProvider for OpenAiCompatProvider {
 
         if is_sse {
             let (prose, meta) =
-                Self::consume_sse_response(resp, req.model, started, None, cancel).await?;
+                Self::consume_sse_response(resp, req.model, started, None, max_reasoning, cancel)
+                    .await?;
             if meta.finish_reason == "cancelled" {
                 return Err(CoreError::Cancelled(
                     "LLM structured stream cancelled".to_string(),
@@ -657,27 +711,36 @@ impl LlmProvider for OpenAiCompatProvider {
     }
 
     async fn list_models(&self) -> CoreResult<Vec<ModelInfo>> {
-        let url = format!("{}/models", self.base_url);
-        let resp = self.apply_auth(self.client.get(&url)).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let err_body = resp.text().await.unwrap_or_default();
-            return Err(CoreError::LlmApi {
-                status: status.as_u16(),
-                body: err_body,
-            });
-        }
+        let v1_models = self.fetch_v1_models_only().await?;
+        let native = self
+            .fetch_lmstudio_native_models()
+            .await
+            .unwrap_or_default();
 
-        let parsed: ModelsListResponse = resp.json().await?;
-        Ok(parsed
-            .data
+        Ok(v1_models
             .into_iter()
             .map(|m| {
-                let context_length = m.effective_context_length();
+                let nat = native
+                    .iter()
+                    .find(|n| n.id == m.id)
+                    .or_else(|| native.iter().find(|n| n.id.eq_ignore_ascii_case(&m.id)));
+                let context_length = nat
+                    .and_then(ModelEntry::effective_context_length)
+                    .or_else(|| m.effective_context_length());
+                let (parameter_billions, parameter_source) = nat
+                    .map(ModelEntry::effective_param_billions)
+                    .filter(|(b, _)| b.is_some())
+                    .unwrap_or_else(|| m.effective_param_billions());
+                let is_loaded = nat
+                    .and_then(|n| n.state.as_deref())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("loaded"));
                 ModelInfo {
                     id: m.id,
                     owned_by: m.owned_by,
                     context_length,
+                    parameter_billions,
+                    parameter_source,
+                    is_loaded,
                 }
             })
             .collect())
@@ -690,19 +753,47 @@ impl LlmProvider for OpenAiCompatProvider {
         }
 
         // 2. Fallback to standard `/v1/models` metadata (`context_length` / `max_model_len`).
-        let models = self.list_models().await?;
+        let models = self.fetch_v1_models_only().await?;
         let needle = model.trim();
         let matched = models
             .iter()
             .find(|m| m.id == needle)
             .or_else(|| models.iter().find(|m| m.id.eq_ignore_ascii_case(needle)))
-            .and_then(|m| m.context_length);
+            .and_then(ModelEntry::effective_context_length);
         if matched.is_some() {
             return Ok(matched);
         }
 
         // 3. Fallback to llama.cpp `/props` (`default_generation_settings.n_ctx`).
         Ok(self.fetch_llamacpp_props_context().await)
+    }
+
+    async fn resolve_model_spec(
+        &self,
+        model: &str,
+        user_ctx_fallback: u32,
+        min_required_ctx: u32,
+    ) -> CoreResult<DetectedModelSpec> {
+        let ctx =
+            resolve_effective_context_limit(self, model, user_ctx_fallback, min_required_ctx).await;
+        let models = self.list_models().await.unwrap_or_default();
+        let needle = model.trim();
+        let matched = models
+            .iter()
+            .find(|m| m.id == needle)
+            .or_else(|| models.iter().find(|m| m.id.eq_ignore_ascii_case(needle)));
+
+        let (parameter_billions, parameter_source) = matched
+            .and_then(|m| m.parameter_billions.map(|b| (Some(b), m.parameter_source)))
+            .unwrap_or_else(|| resolve_param_billions_with_priority(None, None, needle));
+
+        Ok(DetectedModelSpec {
+            model_id: model.to_string(),
+            context_limit: ctx.context_limit,
+            context_source: ctx.source,
+            parameter_billions,
+            parameter_source,
+        })
     }
 }
 
@@ -1132,6 +1223,71 @@ mod tests {
                 .await
                 .unwrap(),
             Some(16_384)
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_model_spec_prefers_api_param_size_then_model_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // 1. /api/v0/models (context)
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s1).await;
+            let native_body = r#"{"data":[{"id":"custom-gemma-31b","state":"loaded","loaded_context_length":24576,"params_string":"26B"}]}"#;
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    native_body.len(),
+                    native_body
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            drop(s1);
+
+            // 2. /v1/models
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s2).await;
+            let v1_body = r#"{"data":[{"id":"custom-gemma-31b","owned_by":"lmstudio"}]}"#;
+            s2.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    v1_body.len(),
+                    v1_body
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            drop(s2);
+
+            // 3. /api/v0/models (merge in list_models)
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s3).await;
+            s3.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    native_body.len(),
+                    native_body
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let provider = OpenAiCompatProvider::new(format!("http://{addr}/v1"), None).unwrap();
+        let spec = provider
+            .resolve_model_spec("custom-gemma-31b", 16_384, 512)
+            .await
+            .unwrap();
+        assert_eq!(spec.context_limit, 24_576);
+        assert_eq!(spec.parameter_billions, Some(26.0));
+        assert_eq!(
+            spec.parameter_source,
+            Some(ParameterSizeSource::ApiReported)
         );
     }
 }

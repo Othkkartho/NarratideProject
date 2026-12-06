@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{ModelProfile, SamplingPreset, MAX_CHAPTER_CHARS, MIN_CHAPTER_CHARS};
+use crate::config::{ModelProfile, MAX_CHAPTER_CHARS, MIN_CHAPTER_CHARS};
 use crate::db::models::{
     Chapter, ChapterStatus, Character, NewChapter, NewChapterBeat, NewGenerationRun, Project,
     ProjectStage,
@@ -166,12 +166,7 @@ pub async fn generate_treatments_cancellable(
                 ChatMessage::system(project.system_prompt.clone()),
                 ChatMessage::user(prompt),
             ],
-            sampling: SamplingPreset::outline(
-                profile
-                    .safe_output_tokens
-                    .max(2048)
-                    .min((project.context_limit as u32) / 2),
-            ),
+            sampling: profile.sampling_for_stage3(project.context_limit as u32),
             num_ctx: Some(project.context_limit as u32),
             stop: Vec::new(),
         };

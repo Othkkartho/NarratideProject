@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{ModelProfile, SamplingPreset};
+use crate::config::ModelProfile;
 use crate::db::models::{
     Chapter, ChapterStatus, NewOverlapReport, OverlapCheckMode, OverlapFinding, OverlapStatus,
     ProjectStage,
@@ -538,7 +538,7 @@ async fn run_llm_overlap_check(
             ),
             ChatMessage::user(prompt),
         ],
-        sampling: SamplingPreset::extraction(profile.safe_output_tokens.min(1536)),
+        sampling: profile.sampling_for_stage5_audit(context_limit),
         num_ctx: Some(context_limit),
         stop: Vec::new(),
     };

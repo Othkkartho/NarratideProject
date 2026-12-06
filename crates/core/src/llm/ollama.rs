@@ -13,8 +13,9 @@ use crate::config::LlmProviderKind;
 use crate::error::{CoreError, CoreResult};
 use crate::llm::thinking::{detect_json_runaway, strip_thinking_blocks, ThinkingStreamSplitter};
 use crate::llm::{
-    ChatMessage, LlmProvider, LlmRequest, LlmResponseMeta, ModelInfo, ProviderHealth, StreamChunk,
-    TokenUsage,
+    resolve_effective_context_limit, resolve_param_billions_with_priority, ChatMessage,
+    DetectedModelSpec, LlmProvider, LlmRequest, LlmResponseMeta, ModelInfo, ParameterSizeSource,
+    ProviderHealth, StreamChunk, TokenUsage,
 };
 
 /// Ollama native HTTP API client.
@@ -25,7 +26,6 @@ pub struct OllamaProvider {
 }
 
 const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
-const MAX_JSON_REASONING_CHARS: usize = 6_000;
 
 impl OllamaProvider {
     /// Creates an Ollama provider pointing at `base_url` (typically `http://127.0.0.1:11434`).
@@ -72,9 +72,9 @@ impl OllamaProvider {
             .filter(|&n| n > 0)
     }
 
-    async fn fetch_show_context_length(&self, model: &str) -> Option<u32> {
+    async fn fetch_show_details(&self, model: &str) -> (Option<u32>, Option<f64>) {
         let url = format!("{}/api/show", self.base_url);
-        let resp = self
+        let Ok(resp) = self
             .client
             .post(&url)
             .header(CONTENT_TYPE, "application/json")
@@ -82,28 +82,56 @@ impl OllamaProvider {
             .timeout(Duration::from_secs(3))
             .send()
             .await
-            .ok()?;
+        else {
+            return (None, None);
+        };
         if !resp.status().is_success() {
-            return None;
+            return (None, None);
         }
-        let parsed: OllamaShowResponse = resp.json().await.ok()?;
-        if let Some(params) = parsed.parameters.as_deref() {
-            if let Some(ctx) = parse_num_ctx_from_parameters(params) {
-                return Some(ctx);
-            }
-        }
+        let Ok(parsed) = resp.json::<OllamaShowResponse>().await else {
+            return (None, None);
+        };
+
+        let mut ctx = parsed
+            .parameters
+            .as_deref()
+            .and_then(parse_num_ctx_from_parameters);
+        let mut param_count: Option<u64> = None;
+
         if let Some(info) = parsed.model_info.as_object() {
             for (k, v) in info {
-                if k.ends_with(".context_length") || k == "context_length" {
-                    if let Some(ctx) = v.as_u64().and_then(|n| u32::try_from(n).ok()) {
-                        if ctx > 0 {
-                            return Some(ctx);
+                if ctx.is_none() && (k.ends_with(".context_length") || k == "context_length") {
+                    if let Some(c) = v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                        if c > 0 {
+                            ctx = Some(c);
                         }
                     }
                 }
+                if param_count.is_none()
+                    && (k.ends_with(".parameter_count") || k == "general.parameter_count")
+                {
+                    param_count = v.as_u64();
+                }
             }
         }
-        None
+
+        let api_str = parsed
+            .details
+            .as_ref()
+            .and_then(|d| d.parameter_size.as_deref());
+        let (param_b, param_src) =
+            resolve_param_billions_with_priority(api_str, param_count, model);
+        let api_param_b = if param_src == Some(ParameterSizeSource::ApiReported) {
+            param_b
+        } else {
+            None
+        };
+
+        (ctx, api_param_b)
+    }
+
+    async fn fetch_show_context_length(&self, model: &str) -> Option<u32> {
+        self.fetch_show_details(model).await.0
     }
 
     async fn consume_ndjson_response(
@@ -111,6 +139,7 @@ impl OllamaProvider {
         default_model: String,
         started: Instant,
         tx: Option<mpsc::Sender<StreamChunk>>,
+        max_json_reasoning_chars: usize,
         cancel: CancellationToken,
     ) -> CoreResult<(String, LlmResponseMeta)> {
         let mut byte_stream = resp.bytes_stream();
@@ -180,7 +209,7 @@ impl OllamaProvider {
                                         is_reasoning: true,
                                     })
                                     .await;
-                            } else if reasoning_acc.chars().count() > MAX_JSON_REASONING_CHARS
+                            } else if reasoning_acc.chars().count() > max_json_reasoning_chars
                                 || detect_json_runaway(&reasoning_acc).is_some()
                             {
                                 tracing::warn!("aborting runaway reasoning in JSON NDJSON stream");
@@ -205,7 +234,7 @@ impl OllamaProvider {
                                     break 'outer;
                                 }
                             } else if sc.is_reasoning {
-                                if reasoning_acc.chars().count() > MAX_JSON_REASONING_CHARS
+                                if reasoning_acc.chars().count() > max_json_reasoning_chars
                                     || detect_json_runaway(&reasoning_acc).is_some()
                                 {
                                     tracing::warn!(
@@ -312,8 +341,14 @@ struct OllamaTagsResponse {
 }
 
 #[derive(Debug, Deserialize)]
+struct OllamaModelDetails {
+    parameter_size: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct OllamaTagModel {
     name: String,
+    details: Option<OllamaModelDetails>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -331,6 +366,7 @@ struct OllamaPsModel {
 #[derive(Debug, Deserialize)]
 struct OllamaShowResponse {
     parameters: Option<String>,
+    details: Option<OllamaModelDetails>,
     #[serde(default)]
     model_info: serde_json::Value,
 }
@@ -379,6 +415,7 @@ impl LlmProvider for OllamaProvider {
         let started = Instant::now();
         let url = format!("{}/api/chat", self.base_url);
 
+        let max_reasoning = req.sampling.max_reasoning_chars_ceiling();
         let body = OllamaChatRequest {
             model: &req.model,
             messages: &req.messages,
@@ -393,7 +430,7 @@ impl LlmProvider for OllamaProvider {
                 stop: &req.stop,
             },
             format: None,
-            think: (!req.sampling.enable_thinking).then_some(false),
+            think: Some(req.sampling.enable_thinking),
         };
 
         let request_builder = self
@@ -424,8 +461,15 @@ impl LlmProvider for OllamaProvider {
             });
         }
 
-        let (_, meta) =
-            Self::consume_ndjson_response(resp, req.model, started, Some(tx), cancel).await?;
+        let (_, meta) = Self::consume_ndjson_response(
+            resp,
+            req.model,
+            started,
+            Some(tx),
+            max_reasoning,
+            cancel,
+        )
+        .await?;
         Ok(meta)
     }
 
@@ -449,6 +493,7 @@ impl LlmProvider for OllamaProvider {
         let started = Instant::now();
         let url = format!("{}/api/chat", self.base_url);
 
+        let max_reasoning = req.sampling.max_reasoning_chars_ceiling();
         let body = OllamaChatRequest {
             model: &req.model,
             messages: &req.messages,
@@ -463,7 +508,7 @@ impl LlmProvider for OllamaProvider {
                 stop: &req.stop,
             },
             format: req.sampling.strict_json_schema.then_some(json_schema),
-            think: (!req.sampling.enable_thinking).then_some(false),
+            think: Some(req.sampling.enable_thinking),
         };
 
         let request_builder = self
@@ -500,8 +545,15 @@ impl LlmProvider for OllamaProvider {
             });
 
         if is_ndjson {
-            let (prose, meta) =
-                Self::consume_ndjson_response(resp, req.model, started, None, cancel).await?;
+            let (prose, meta) = Self::consume_ndjson_response(
+                resp,
+                req.model,
+                started,
+                None,
+                max_reasoning,
+                cancel,
+            )
+            .await?;
             if meta.finish_reason == "cancelled" {
                 return Err(CoreError::Cancelled(
                     "LLM structured stream cancelled".to_string(),
@@ -580,10 +632,18 @@ impl LlmProvider for OllamaProvider {
         Ok(parsed
             .models
             .into_iter()
-            .map(|m| ModelInfo {
-                id: m.name,
-                owned_by: Some("ollama".to_string()),
-                context_length: None,
+            .map(|m| {
+                let api_str = m.details.as_ref().and_then(|d| d.parameter_size.as_deref());
+                let (parameter_billions, parameter_source) =
+                    resolve_param_billions_with_priority(api_str, None, &m.name);
+                ModelInfo {
+                    id: m.name,
+                    owned_by: Some("ollama".to_string()),
+                    context_length: None,
+                    parameter_billions,
+                    parameter_source,
+                    is_loaded: false,
+                }
             })
             .collect())
     }
@@ -593,6 +653,47 @@ impl LlmProvider for OllamaProvider {
             return Ok(Some(ctx));
         }
         Ok(self.fetch_show_context_length(model).await)
+    }
+
+    async fn resolve_model_spec(
+        &self,
+        model: &str,
+        user_ctx_fallback: u32,
+        min_required_ctx: u32,
+    ) -> CoreResult<DetectedModelSpec> {
+        let ctx =
+            resolve_effective_context_limit(self, model, user_ctx_fallback, min_required_ctx).await;
+
+        let tags = self.list_models().await.unwrap_or_default();
+        let needle = model.trim();
+        let matched = tags
+            .iter()
+            .find(|m| m.id == needle)
+            .or_else(|| tags.iter().find(|m| m.id.eq_ignore_ascii_case(needle)));
+
+        let mut parameter_billions = matched.and_then(|m| m.parameter_billions);
+        let mut parameter_source = matched.and_then(|m| m.parameter_source);
+
+        if parameter_source != Some(ParameterSizeSource::ApiReported) {
+            let (_, show_param_b) = self.fetch_show_details(model).await;
+            if let Some(b) = show_param_b {
+                parameter_billions = Some(b);
+                parameter_source = Some(ParameterSizeSource::ApiReported);
+            }
+        }
+        if parameter_billions.is_none() {
+            let (b, s) = resolve_param_billions_with_priority(None, None, needle);
+            parameter_billions = b;
+            parameter_source = s;
+        }
+
+        Ok(DetectedModelSpec {
+            model_id: model.to_string(),
+            context_limit: ctx.context_limit,
+            context_source: ctx.source,
+            parameter_billions,
+            parameter_source,
+        })
     }
 }
 
@@ -836,5 +937,70 @@ mod tests {
             p2.resolve_model_context_length("qwen3:32b").await.unwrap(),
             Some(32_768)
         );
+    }
+
+    #[tokio::test]
+    async fn ollama_sends_think_true_and_parses_api_parameter_size() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s1).await;
+            let tags =
+                r#"{"models":[{"name":"gemma4:latest","details":{"parameter_size":"26B"}}]}"#;
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    tags.len(),
+                    tags
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let (_, body) = read_http_request(&mut s2).await;
+            let req_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(req_json["think"], true);
+            let done = "{\"model\":\"gemma4:latest\",\"message\":{\"content\":\"완료.\"},\"done\":true,\"done_reason\":\"stop\"}\n";
+            s2.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    done.len(),
+                    done
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let provider = OllamaProvider::new(format!("http://{addr}")).unwrap();
+        let models = provider.list_models().await.unwrap();
+        assert_eq!(models[0].parameter_billions, Some(26.0));
+        assert_eq!(
+            models[0].parameter_source,
+            Some(ParameterSizeSource::ApiReported)
+        );
+
+        let mut sampling = SamplingPreset::prose(1024);
+        sampling.enable_thinking = true;
+        sampling.think_budget_ratio = 0.5;
+        let req = LlmRequest {
+            model: "gemma4:latest".to_string(),
+            messages: vec![ChatMessage::user("테스트")],
+            sampling,
+            num_ctx: Some(16_384),
+            stop: Vec::new(),
+        };
+        let (tx, _rx) = mpsc::channel(8);
+        let meta = provider
+            .generate_stream(req, tx, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(meta.finish_reason, "stop");
     }
 }

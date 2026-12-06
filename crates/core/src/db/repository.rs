@@ -166,6 +166,31 @@ impl Database {
         Ok(())
     }
 
+    /// Updates the persisted `model_profile_json` snapshot for a project.
+    pub async fn update_project_model_profile(
+        &self,
+        project_id: i64,
+        model_profile_json: &str,
+    ) -> CoreResult<()> {
+        let result = sqlx::query(
+            r#"
+            UPDATE projects
+            SET model_profile_json = ?,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE id = ?
+            "#,
+        )
+        .bind(model_profile_json)
+        .bind(project_id)
+        .execute(&self.pool)
+        .await?;
+
+        if result.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("project id {project_id}")));
+        }
+        Ok(())
+    }
+
     // -------------------------------------------------------------------------
     // Characters
     // -------------------------------------------------------------------------

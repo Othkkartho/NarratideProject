@@ -81,6 +81,8 @@ pub struct AppSettings {
     pub default_workspace_dir: String,
     #[serde(default)]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub allow_edit_detected_model_info: bool,
 }
 
 impl Default for AppSettings {
@@ -92,15 +94,70 @@ impl Default for AppSettings {
             github_repo: DEFAULT_GITHUB_REPO.to_string(),
             default_workspace_dir: "./projects".to_string(),
             auto_check_updates: false,
+            allow_edit_detected_model_info: false,
         }
     }
 }
 
-/// Returns `<current_working_dir>/config`.
+fn is_unwritable_bundle_cwd(cwd: &Path) -> bool {
+    let raw = cwd.to_string_lossy();
+    raw == "/" || raw.starts_with("/Volumes/") || raw.contains(".app/Contents")
+}
+
+fn platform_user_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home).join("Library/Application Support/Narratide");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home).join(".local/share/narratide");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local).join("Narratide");
+        }
+    }
+    std::env::temp_dir().join("narratide")
+}
+
+/// Returns the writable application root directory.
+///
+/// Uses `current_dir()` during CLI or portable runs, and falls back to the OS user data
+/// directory when launched from a macOS `.app` bundle or read-only root (`/`).
+pub fn default_app_root_dir() -> PathBuf {
+    match std::env::current_dir() {
+        Ok(cwd) if !is_unwritable_bundle_cwd(&cwd) => cwd,
+        _ => platform_user_data_dir(),
+    }
+}
+
+/// Resolves a workspace directory path, anchoring relative paths to [`default_app_root_dir`]
+/// when running inside an `.app` bundle or read-only working directory.
+pub fn resolve_workspace_dir(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let p = Path::new(if trimmed.is_empty() {
+        "./projects"
+    } else {
+        trimmed
+    });
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    match std::env::current_dir() {
+        Ok(cwd) if !is_unwritable_bundle_cwd(&cwd) => p.to_path_buf(),
+        _ => default_app_root_dir().join(p),
+    }
+}
+
+/// Returns `<default_app_root_dir>/config`.
 pub fn default_config_dir() -> PathBuf {
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("config")
+    default_app_root_dir().join("config")
 }
 
 impl AppSettings {
@@ -194,6 +251,7 @@ mod tests {
         assert_eq!(s.ai_retry_count, 3);
         assert_eq!(s.ai_retry_backoff_ms, 1500);
         assert_eq!(s.github_repo, "Othkkartho/NarratideProject");
+        assert!(!s.allow_edit_detected_model_info);
         assert!(s.validate().is_ok());
     }
 
@@ -213,12 +271,26 @@ mod tests {
             github_repo: "Othkkartho/NarratideProject".to_string(),
             default_workspace_dir: "./my_novels".to_string(),
             auto_check_updates: true,
+            allow_edit_detected_model_info: true,
         };
         let saved_path = custom.save_to_dir(&dir).unwrap();
         assert!(saved_path.is_file());
 
         let loaded = AppSettings::load_from_dir(&dir).unwrap();
         assert_eq!(loaded, custom);
+
+        // Legacy TOML without allow_edit_detected_model_info defaults it to false.
+        let legacy_toml = r#"
+language = "ko"
+ai_retry_count = 3
+ai_retry_backoff_ms = 1500
+github_repo = "Othkkartho/NarratideProject"
+default_workspace_dir = "./projects"
+auto_check_updates = false
+"#;
+        std::fs::write(&saved_path, legacy_toml).unwrap();
+        let legacy_loaded = AppSettings::load_from_dir(&dir).unwrap();
+        assert!(!legacy_loaded.allow_edit_detected_model_info);
     }
 
     #[test]

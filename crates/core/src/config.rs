@@ -57,6 +57,30 @@ fn default_true() -> bool {
     true
 }
 
+fn default_think_budget_ratio() -> f32 {
+    0.30
+}
+
+fn default_top_p() -> f32 {
+    0.90
+}
+
+fn default_profile_id() -> String {
+    "medium".to_string()
+}
+
+fn default_profile_name() -> String {
+    "Medium (20B~40B)".to_string()
+}
+
+fn default_min_param_b() -> f64 {
+    20.0
+}
+
+fn default_max_param_b() -> f64 {
+    40.0
+}
+
 /// Task-specific LLM sampling hyperparameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SamplingPreset {
@@ -69,11 +93,48 @@ pub struct SamplingPreset {
     pub max_tokens: u32,
     #[serde(default)]
     pub enable_thinking: bool,
+    #[serde(default = "default_think_budget_ratio")]
+    pub think_budget_ratio: f32,
     #[serde(default = "default_true")]
     pub strict_json_schema: bool,
 }
 
 impl SamplingPreset {
+    /// Clamps a thinking-token budget ratio into the supported `0.0..=0.90` range.
+    pub fn clamp_think_ratio(ratio: f32) -> f32 {
+        if ratio.is_finite() {
+            ratio.clamp(0.0, 0.90)
+        } else {
+            0.30
+        }
+    }
+
+    /// Computes the maximum reasoning character ceiling derived from `max_tokens` and
+    /// `think_budget_ratio` when thinking is enabled, or returns the default `6,000` char safety cap.
+    pub fn max_reasoning_chars_ceiling(&self) -> usize {
+        if !self.enable_thinking {
+            return 6_000;
+        }
+        let ratio = f64::from(Self::clamp_think_ratio(self.think_budget_ratio));
+        let est = (f64::from(self.max_tokens) * ratio * 2.5).ceil() as usize;
+        est.clamp(1_200, 24_000)
+    }
+
+    /// Returns the OpenAI-compatible `reasoning_effort` hint matching `enable_thinking` and `think_budget_ratio`.
+    pub fn reasoning_effort_hint(&self) -> Option<&'static str> {
+        if !self.enable_thinking {
+            return Some("none");
+        }
+        let ratio = Self::clamp_think_ratio(self.think_budget_ratio);
+        if ratio <= 0.30 {
+            Some("low")
+        } else if ratio <= 0.65 {
+            Some("medium")
+        } else {
+            Some("high")
+        }
+    }
+
     /// Preset for synopsis and arc-based treatment planning.
     pub fn outline(max_tokens: u32) -> Self {
         Self {
@@ -85,6 +146,7 @@ impl SamplingPreset {
             repeat_penalty: 1.05,
             max_tokens,
             enable_thinking: false,
+            think_budget_ratio: default_think_budget_ratio(),
             strict_json_schema: true,
         }
     }
@@ -100,6 +162,7 @@ impl SamplingPreset {
             repeat_penalty: 1.06,
             max_tokens,
             enable_thinking: false,
+            think_budget_ratio: default_think_budget_ratio(),
             strict_json_schema: true,
         }
     }
@@ -115,6 +178,7 @@ impl SamplingPreset {
             repeat_penalty: 1.06,
             max_tokens,
             enable_thinking: false,
+            think_budget_ratio: default_think_budget_ratio(),
             strict_json_schema: true,
         }
     }
@@ -130,6 +194,7 @@ impl SamplingPreset {
             repeat_penalty: 1.02,
             max_tokens,
             enable_thinking: false,
+            think_budget_ratio: default_think_budget_ratio(),
             strict_json_schema: true,
         }
     }
@@ -145,14 +210,145 @@ impl SamplingPreset {
             repeat_penalty: 1.12,
             max_tokens,
             enable_thinking: false,
+            think_budget_ratio: default_think_budget_ratio(),
             strict_json_schema: true,
         }
     }
 }
 
-/// Elastic chunking and budget profile matched to the local model's capacity.
+/// Independent generation parameters applied to a specific pipeline stage (1..=6).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageGenerationConfig {
+    #[serde(default)]
+    pub enable_thinking: bool,
+    #[serde(default = "default_think_budget_ratio")]
+    pub think_budget_ratio: f32,
+    pub max_tokens: u32,
+    pub temperature: f32,
+    #[serde(default = "default_top_p")]
+    pub top_p: f32,
+}
+
+impl StageGenerationConfig {
+    /// Validates stage parameter bounds.
+    pub fn validate(&self, stage_label: &str) -> CoreResult<()> {
+        if self.max_tokens < 128 {
+            return Err(CoreError::Validation(format!(
+                "{stage_label}.max_tokens ({}) must be at least 128",
+                self.max_tokens
+            )));
+        }
+        if !self.think_budget_ratio.is_finite()
+            || self.think_budget_ratio < 0.0
+            || self.think_budget_ratio > 0.90
+        {
+            return Err(CoreError::Validation(format!(
+                "{stage_label}.think_budget_ratio ({}) must be between 0.0 and 0.90",
+                self.think_budget_ratio
+            )));
+        }
+        if !self.temperature.is_finite() || self.temperature < 0.0 || self.temperature > 2.0 {
+            return Err(CoreError::Validation(format!(
+                "{stage_label}.temperature ({}) must be between 0.0 and 2.0",
+                self.temperature
+            )));
+        }
+        if !self.top_p.is_finite() || self.top_p < 0.05 || self.top_p > 1.0 {
+            return Err(CoreError::Validation(format!(
+                "{stage_label}.top_p ({}) must be between 0.05 and 1.0",
+                self.top_p
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Per-stage generation hyperparameters across all 6 pipeline stages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PipelineStageConfigs {
+    pub stage_1_setup: StageGenerationConfig,
+    pub stage_2_synopsis: StageGenerationConfig,
+    pub stage_3_treatment: StageGenerationConfig,
+    pub stage_4_drafting: StageGenerationConfig,
+    pub stage_5_review: StageGenerationConfig,
+    pub stage_6_export: StageGenerationConfig,
+}
+
+impl PipelineStageConfigs {
+    /// Builds default per-stage settings derived from a profile's `safe_output_tokens`.
+    pub fn defaults_for_safe_tokens(safe_output_tokens: u32) -> Self {
+        let base = safe_output_tokens.max(256);
+        Self {
+            stage_1_setup: StageGenerationConfig {
+                enable_thinking: false,
+                think_budget_ratio: default_think_budget_ratio(),
+                max_tokens: 512,
+                temperature: 0.20,
+                top_p: 0.85,
+            },
+            stage_2_synopsis: StageGenerationConfig {
+                enable_thinking: false,
+                think_budget_ratio: default_think_budget_ratio(),
+                max_tokens: base.max(1_800),
+                temperature: 0.55,
+                top_p: 0.90,
+            },
+            stage_3_treatment: StageGenerationConfig {
+                enable_thinking: false,
+                think_budget_ratio: default_think_budget_ratio(),
+                max_tokens: base.max(2_048),
+                temperature: 0.55,
+                top_p: 0.90,
+            },
+            stage_4_drafting: StageGenerationConfig {
+                enable_thinking: false,
+                think_budget_ratio: default_think_budget_ratio(),
+                max_tokens: base,
+                temperature: 0.78,
+                top_p: 0.92,
+            },
+            stage_5_review: StageGenerationConfig {
+                enable_thinking: false,
+                think_budget_ratio: default_think_budget_ratio(),
+                max_tokens: base.min(2_048),
+                temperature: 0.15,
+                top_p: 0.82,
+            },
+            stage_6_export: StageGenerationConfig {
+                enable_thinking: false,
+                think_budget_ratio: default_think_budget_ratio(),
+                max_tokens: 1_024,
+                temperature: 0.20,
+                top_p: 0.85,
+            },
+        }
+    }
+
+    /// Validates all 6 stage configurations.
+    pub fn validate(&self) -> CoreResult<()> {
+        self.stage_1_setup.validate("stage_1_setup")?;
+        self.stage_2_synopsis.validate("stage_2_synopsis")?;
+        self.stage_3_treatment.validate("stage_3_treatment")?;
+        self.stage_4_drafting.validate("stage_4_drafting")?;
+        self.stage_5_review.validate("stage_5_review")?;
+        self.stage_6_export.validate("stage_6_export")?;
+        Ok(())
+    }
+}
+
+/// Elastic chunking, parameter range, and per-stage budget profile matched to a local model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelProfile {
+    #[serde(default = "default_profile_id")]
+    pub id: String,
+    #[serde(default = "default_profile_name")]
+    pub name: String,
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default = "default_min_param_b")]
+    pub min_param_b: f64,
+    #[serde(default = "default_max_param_b")]
+    pub max_param_b: f64,
     pub tier: ModelTier,
     pub safe_output_tokens: u32,
     pub target_chars_per_beat: u32,
@@ -160,46 +356,185 @@ pub struct ModelProfile {
     pub proofread_chunk_chars: u32,
     pub rolling_tail_chars: u32,
     pub summary_tier2_window: u32,
+    #[serde(default)]
+    pub stage_configs: Option<PipelineStageConfigs>,
 }
 
 impl ModelProfile {
-    /// Profile for small 7B~14B models running with 8K~16K context.
+    /// Profile for small 1B~19.9B models running with 8K~16K context.
     pub fn small() -> Self {
+        let safe_output_tokens = 1_200;
         Self {
+            id: "small".to_string(),
+            name: "Small (1B~19.9B)".to_string(),
+            builtin: true,
+            min_param_b: 1.0,
+            max_param_b: 19.9,
             tier: ModelTier::Small,
-            safe_output_tokens: 1_200,
+            safe_output_tokens,
             target_chars_per_beat: 750,
             treatment_batch_size: 3,
             proofread_chunk_chars: 800,
             rolling_tail_chars: 450,
             summary_tier2_window: 3,
+            stage_configs: Some(PipelineStageConfigs::defaults_for_safe_tokens(
+                safe_output_tokens,
+            )),
         }
     }
 
-    /// Default profile tuned for LM Studio + Gemma 4 31B (24K~32K context).
+    /// Default profile tuned for LM Studio + Gemma 4 31B (20B~40B, 24K~32K context).
     pub fn medium_gemma4_31b() -> Self {
+        let safe_output_tokens = 2_200;
         Self {
+            id: "medium".to_string(),
+            name: "Medium (20B~40B)".to_string(),
+            builtin: true,
+            min_param_b: 20.0,
+            max_param_b: 40.0,
             tier: ModelTier::Medium,
-            safe_output_tokens: 2_200,
+            safe_output_tokens,
             target_chars_per_beat: 1_150,
             treatment_batch_size: 5,
             proofread_chunk_chars: 1_300,
             rolling_tail_chars: 650,
             summary_tier2_window: 4,
+            stage_configs: Some(PipelineStageConfigs::defaults_for_safe_tokens(
+                safe_output_tokens,
+            )),
         }
     }
 
-    /// Profile for large 70B+ models with 32K~128K context.
+    /// Profile for large 40.1B+ models with 32K~128K context.
     pub fn large() -> Self {
+        let safe_output_tokens = 3_500;
         Self {
+            id: "large".to_string(),
+            name: "Large (40.1B~500B)".to_string(),
+            builtin: true,
+            min_param_b: 40.1,
+            max_param_b: 500.0,
             tier: ModelTier::Large,
-            safe_output_tokens: 3_500,
+            safe_output_tokens,
             target_chars_per_beat: 1_750,
             treatment_batch_size: 8,
             proofread_chunk_chars: 2_200,
             rolling_tail_chars: 900,
             summary_tier2_window: 6,
+            stage_configs: Some(PipelineStageConfigs::defaults_for_safe_tokens(
+                safe_output_tokens,
+            )),
         }
+    }
+
+    /// Returns explicit stage configurations or derives defaults from `safe_output_tokens`.
+    pub fn resolved_stage_configs(&self) -> PipelineStageConfigs {
+        self.stage_configs.clone().unwrap_or_else(|| {
+            PipelineStageConfigs::defaults_for_safe_tokens(self.safe_output_tokens)
+        })
+    }
+
+    /// Ensures `stage_configs` is populated (e.g. after loading legacy TOML/JSON).
+    pub fn with_populated_stage_configs(mut self) -> Self {
+        if self.stage_configs.is_none() {
+            self.stage_configs = Some(PipelineStageConfigs::defaults_for_safe_tokens(
+                self.safe_output_tokens,
+            ));
+        }
+        self
+    }
+
+    /// Clamps a requested stage `max_tokens` so it fits comfortably within `context_limit`.
+    pub fn clamp_stage_max_tokens(raw_max: u32, context_limit: u32) -> u32 {
+        let cap = context_limit.saturating_sub(512).max(256);
+        raw_max.max(128).min(cap)
+    }
+
+    /// Returns the Stage 1 sampling preset (auto title/slug).
+    pub fn sampling_for_stage1(&self, context_limit: u32) -> SamplingPreset {
+        let cfg = self.resolved_stage_configs().stage_1_setup;
+        let mut p =
+            SamplingPreset::extraction(Self::clamp_stage_max_tokens(cfg.max_tokens, context_limit));
+        p.temperature = cfg.temperature;
+        p.top_p = cfg.top_p;
+        p.enable_thinking = cfg.enable_thinking;
+        p.think_budget_ratio = SamplingPreset::clamp_think_ratio(cfg.think_budget_ratio);
+        p
+    }
+
+    /// Returns the Stage 2 sampling preset (synopsis generation).
+    pub fn sampling_for_stage2(&self, context_limit: u32) -> SamplingPreset {
+        let cfg = self.resolved_stage_configs().stage_2_synopsis;
+        let max_tok = Self::clamp_stage_max_tokens(cfg.max_tokens, (context_limit / 2).max(512));
+        let mut p = SamplingPreset::outline(max_tok);
+        p.temperature = cfg.temperature;
+        p.top_p = cfg.top_p;
+        p.enable_thinking = cfg.enable_thinking;
+        p.think_budget_ratio = SamplingPreset::clamp_think_ratio(cfg.think_budget_ratio);
+        p
+    }
+
+    /// Returns the Stage 3 sampling preset (arc-chunked treatments).
+    pub fn sampling_for_stage3(&self, context_limit: u32) -> SamplingPreset {
+        let cfg = self.resolved_stage_configs().stage_3_treatment;
+        let max_tok = Self::clamp_stage_max_tokens(cfg.max_tokens, (context_limit / 2).max(512));
+        let mut p = SamplingPreset::outline(max_tok);
+        p.temperature = cfg.temperature;
+        p.top_p = cfg.top_p;
+        p.enable_thinking = cfg.enable_thinking;
+        p.think_budget_ratio = SamplingPreset::clamp_think_ratio(cfg.think_budget_ratio);
+        p
+    }
+
+    /// Returns the Stage 4 prose drafting sampling preset (with optional repetition backoff).
+    pub fn sampling_for_stage4_prose(&self, context_limit: u32, backoff: bool) -> SamplingPreset {
+        let cfg = self.resolved_stage_configs().stage_4_drafting;
+        let max_tok = Self::clamp_stage_max_tokens(cfg.max_tokens, context_limit);
+        let mut p = if backoff {
+            SamplingPreset::backoff(max_tok)
+        } else {
+            let mut base = SamplingPreset::prose(max_tok);
+            base.temperature = cfg.temperature;
+            base.top_p = cfg.top_p;
+            base
+        };
+        p.enable_thinking = cfg.enable_thinking;
+        p.think_budget_ratio = SamplingPreset::clamp_think_ratio(cfg.think_budget_ratio);
+        p
+    }
+
+    /// Returns the Stage 4 structured post-chapter extraction / arc-summary sampling preset.
+    pub fn sampling_for_stage4_extract(&self, context_limit: u32) -> SamplingPreset {
+        let cfg = self.resolved_stage_configs().stage_4_drafting;
+        let max_tok = Self::clamp_stage_max_tokens(cfg.max_tokens.min(2_048), context_limit);
+        let mut p = SamplingPreset::extraction(max_tok);
+        p.enable_thinking = cfg.enable_thinking;
+        p.think_budget_ratio = SamplingPreset::clamp_think_ratio(cfg.think_budget_ratio);
+        p
+    }
+
+    /// Returns the Stage 5A semantic overlap audit sampling preset.
+    pub fn sampling_for_stage5_audit(&self, context_limit: u32) -> SamplingPreset {
+        let cfg = self.resolved_stage_configs().stage_5_review;
+        let max_tok = Self::clamp_stage_max_tokens(cfg.max_tokens.min(1_536), context_limit);
+        let mut p = SamplingPreset::extraction(max_tok);
+        p.temperature = cfg.temperature;
+        p.top_p = cfg.top_p;
+        p.enable_thinking = cfg.enable_thinking;
+        p.think_budget_ratio = SamplingPreset::clamp_think_ratio(cfg.think_budget_ratio);
+        p
+    }
+
+    /// Returns the Stage 5B surgical proofreading sampling preset.
+    pub fn sampling_for_stage5_proofread(&self, context_limit: u32) -> SamplingPreset {
+        let cfg = self.resolved_stage_configs().stage_5_review;
+        let max_tok = Self::clamp_stage_max_tokens(cfg.max_tokens, context_limit);
+        let mut p = SamplingPreset::proofread(max_tok);
+        p.temperature = cfg.temperature;
+        p.top_p = cfg.top_p;
+        p.enable_thinking = cfg.enable_thinking;
+        p.think_budget_ratio = SamplingPreset::clamp_think_ratio(cfg.think_budget_ratio);
+        p
     }
 
     /// Computes how many beats a chapter with `target_chars` should be split into.
@@ -208,18 +543,28 @@ impl ModelProfile {
         target_chars.div_ceil(per_beat).max(3)
     }
 
-    /// Validates profile bounds against the configured effective context limit.
-    pub fn validate(&self, context_limit: u32) -> CoreResult<()> {
+    /// Validates profile internal bounds and parameter range independent of `context_limit`.
+    pub fn validate_definition(&self) -> CoreResult<()> {
+        if self.name.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "model profile name cannot be empty".to_string(),
+            ));
+        }
+        if !self.min_param_b.is_finite()
+            || !self.max_param_b.is_finite()
+            || self.min_param_b < 0.1
+            || self.max_param_b < self.min_param_b
+            || self.max_param_b > 2_000.0
+        {
+            return Err(CoreError::Validation(format!(
+                "parameter size range ({}B ~ {}B) must satisfy 0.1 <= min <= max <= 2000",
+                self.min_param_b, self.max_param_b
+            )));
+        }
         if self.safe_output_tokens < 256 {
             return Err(CoreError::Validation(
                 "safe_output_tokens must be at least 256".to_string(),
             ));
-        }
-        if self.safe_output_tokens >= context_limit {
-            return Err(CoreError::Validation(format!(
-                "safe_output_tokens ({}) must be smaller than context_limit ({})",
-                self.safe_output_tokens, context_limit
-            )));
         }
         if self.target_chars_per_beat < 200 {
             return Err(CoreError::Validation(
@@ -240,6 +585,24 @@ impl ModelProfile {
             return Err(CoreError::Validation(
                 "rolling_tail_chars must be at least 200".to_string(),
             ));
+        }
+        if self.summary_tier2_window == 0 || self.summary_tier2_window > 20 {
+            return Err(CoreError::Validation(
+                "summary_tier2_window must be between 1 and 20".to_string(),
+            ));
+        }
+        self.resolved_stage_configs().validate()?;
+        Ok(())
+    }
+
+    /// Validates profile bounds against the configured effective context limit.
+    pub fn validate(&self, context_limit: u32) -> CoreResult<()> {
+        self.validate_definition()?;
+        if self.safe_output_tokens >= context_limit {
+            return Err(CoreError::Validation(format!(
+                "safe_output_tokens ({}) must be smaller than context_limit ({})",
+                self.safe_output_tokens, context_limit
+            )));
         }
         Ok(())
     }
@@ -416,5 +779,48 @@ mod tests {
         assert_eq!(large.recommended_beat_count(3_000), 3);
         assert_eq!(large.recommended_beat_count(5_500), 4);
         assert_eq!(large.recommended_beat_count(10_000), 6);
+    }
+
+    #[test]
+    fn deserializes_legacy_model_profile_without_stage_configs() {
+        let legacy_json = r#"{
+            "tier": "small",
+            "safe_output_tokens": 1200,
+            "target_chars_per_beat": 750,
+            "treatment_batch_size": 3,
+            "proofread_chunk_chars": 800,
+            "rolling_tail_chars": 450,
+            "summary_tier2_window": 3
+        }"#;
+        let parsed: ModelProfile = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.validate(8_192).is_ok());
+        let stages = parsed.resolved_stage_configs();
+        assert_eq!(stages.stage_4_drafting.max_tokens, 1_200);
+        assert!(!stages.stage_4_drafting.enable_thinking);
+    }
+
+    #[test]
+    fn stage_configs_control_per_stage_thinking_ratio_and_max_tokens() {
+        let mut profile = ModelProfile::medium_gemma4_31b();
+        let mut stages = profile.resolved_stage_configs();
+        stages.stage_2_synopsis.enable_thinking = true;
+        stages.stage_2_synopsis.think_budget_ratio = 0.70;
+        stages.stage_2_synopsis.max_tokens = 3_000;
+        stages.stage_4_drafting.enable_thinking = false;
+        stages.stage_4_drafting.max_tokens = 1_900;
+        profile.stage_configs = Some(stages);
+
+        let s2 = profile.sampling_for_stage2(24_576);
+        assert!(s2.enable_thinking);
+        assert!((s2.think_budget_ratio - 0.70).abs() < 1e-6);
+        assert_eq!(s2.max_tokens, 3_000);
+        assert_eq!(s2.reasoning_effort_hint(), Some("high"));
+        assert!(s2.max_reasoning_chars_ceiling() > 4_000);
+
+        let s4 = profile.sampling_for_stage4_prose(24_576, false);
+        assert!(!s4.enable_thinking);
+        assert_eq!(s4.max_tokens, 1_900);
+        assert_eq!(s4.reasoning_effort_hint(), Some("none"));
+        assert_eq!(s4.max_reasoning_chars_ceiling(), 6_000);
     }
 }

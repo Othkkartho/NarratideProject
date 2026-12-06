@@ -209,7 +209,10 @@ impl MemoryBuilder {
         let key_dialogues: Vec<String> =
             serde_json::from_str(&chapter.key_dialogues_json).unwrap_or_default();
 
-        let budget = TokenBudget::new(project.context_limit as u32, profile.safe_output_tokens);
+        let reserved_out = profile
+            .sampling_for_stage4_prose(project.context_limit as u32, false)
+            .max_tokens;
+        let budget = TokenBudget::new(project.context_limit as u32, reserved_out);
         let estimator = TokenEstimator::new(project.ko_tokens_per_char);
 
         let mut ctx = AssembledContext {

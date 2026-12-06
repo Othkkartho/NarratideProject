@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{ModelProfile, SamplingPreset};
+use crate::config::ModelProfile;
 use crate::db::models::{
     ChapterStatus, NewRevisionPatch, PatchCategory, PatchStatus, ProjectStage,
 };
@@ -183,7 +183,7 @@ pub async fn proofread_chapter_cancellable(
                 ),
                 ChatMessage::user(prompt),
             ],
-            sampling: SamplingPreset::proofread(profile.safe_output_tokens.min(2048)),
+            sampling: profile.sampling_for_stage5_proofread(project.context_limit as u32),
             num_ctx: Some(project.context_limit as u32),
             stop: Vec::new(),
         };

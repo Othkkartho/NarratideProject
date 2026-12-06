@@ -7,9 +7,10 @@ pub mod retry;
 pub mod thinking;
 pub mod watchdog;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use regex::Regex;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,6 @@ use crate::llm::retry::{is_retryable_llm_error, sleep_cancellable, RetryPolicy, 
 use crate::llm::watchdog::{RepetitionWatchdog, WatchdogConfig, WatchdogVerdict};
 
 const MAX_STRUCTURED_RETRIES: u32 = 2;
-const MAX_REASONING_CHARS: usize = 6_000;
 
 /// Chat message role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,7 +104,7 @@ pub struct LlmResponseMeta {
 }
 
 /// Server connectivity check result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderHealth {
     pub ok: bool,
     pub provider: LlmProviderKind,
@@ -130,12 +130,152 @@ pub struct ResolvedContextLimit {
     pub source: ContextLimitSource,
 }
 
+/// Origin of a detected model parameter count (Priority 1: API vs Priority 2: Model ID parsing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParameterSizeSource {
+    ApiReported,
+    ModelIdParsed,
+}
+
 /// Basic metadata for an available model reported by the server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
     pub owned_by: Option<String>,
     pub context_length: Option<u32>,
+    #[serde(default)]
+    pub parameter_billions: Option<f64>,
+    #[serde(default)]
+    pub parameter_source: Option<ParameterSizeSource>,
+    #[serde(default)]
+    pub is_loaded: bool,
+}
+
+/// Resolved context limit and parameter size metadata for a single model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DetectedModelSpec {
+    pub model_id: String,
+    pub context_limit: u32,
+    pub context_source: ContextLimitSource,
+    pub parameter_billions: Option<f64>,
+    pub parameter_source: Option<ParameterSizeSource>,
+}
+
+/// Parses an API-reported parameter size string (e.g. `"31B"`, `"26.2B"`, `"8x7B"`, `"31000M"`).
+pub fn parse_param_billions_from_api_str(raw: &str) -> Option<f64> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return None;
+    }
+
+    static RE_MOE: OnceLock<Regex> = OnceLock::new();
+    static RE_B: OnceLock<Regex> = OnceLock::new();
+    static RE_M: OnceLock<Regex> = OnceLock::new();
+
+    let re_moe = RE_MOE.get_or_init(|| Regex::new(r"(?i)^(\d+)x(\d+(?:\.\d+)?)b$").unwrap());
+    let re_b = RE_B.get_or_init(|| Regex::new(r"(?i)^(\d+(?:\.\d+)?)b$").unwrap());
+    let re_m = RE_M.get_or_init(|| Regex::new(r"(?i)^(\d+(?:\.\d+)?)m$").unwrap());
+
+    for token in clean.split([' ', '-', '_', ',', '(', ')']) {
+        let tok = token.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some(caps) = re_moe.captures(tok) {
+            let experts: f64 = caps.get(1)?.as_str().parse().ok()?;
+            let each_b: f64 = caps.get(2)?.as_str().parse().ok()?;
+            let total = experts * each_b;
+            if (0.1..=2_000.0).contains(&total) {
+                return Some(total);
+            }
+        }
+        if let Some(caps) = re_b.captures(tok) {
+            let val: f64 = caps.get(1)?.as_str().parse().ok()?;
+            if (0.1..=2_000.0).contains(&val) {
+                return Some(val);
+            }
+        }
+        if let Some(caps) = re_m.captures(tok) {
+            let val_m: f64 = caps.get(1)?.as_str().parse().ok()?;
+            let val_b = val_m / 1_000.0;
+            if (0.1..=2_000.0).contains(&val_b) {
+                return Some(val_b);
+            }
+        }
+    }
+    None
+}
+
+/// Priority-2 parser extracting parameter size in billions from a model ID string
+/// (e.g. `gemma-4-31b-jang_4m-crack` -> `31.0`, `foo-26B-instruct` -> `26.0`, `qwen2.5-72b` -> `72.0`).
+pub fn parse_param_billions_from_model_id(model_id: &str) -> Option<f64> {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let without_ext = trimmed
+        .strip_suffix(".gguf")
+        .or_else(|| trimmed.strip_suffix(".GGUF"))
+        .or_else(|| trimmed.strip_suffix(".bin"))
+        .unwrap_or(trimmed);
+
+    static RE_MOE: OnceLock<Regex> = OnceLock::new();
+    static RE_B: OnceLock<Regex> = OnceLock::new();
+
+    let re_moe = RE_MOE.get_or_init(|| Regex::new(r"(?i)^(\d+)x(\d+(?:\.\d+)?)b$").unwrap());
+    let re_b = RE_B.get_or_init(|| Regex::new(r"(?i)^(\d+(?:\.\d+)?)b$").unwrap());
+
+    for token in without_ext.split(['-', '_', ':', '/', ' ', '@', '+']) {
+        let tok = token.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some(caps) = re_moe.captures(tok) {
+            let experts: f64 = caps.get(1)?.as_str().parse().ok()?;
+            let each_b: f64 = caps.get(2)?.as_str().parse().ok()?;
+            let total = experts * each_b;
+            if (0.1..=2_000.0).contains(&total) {
+                return Some(total);
+            }
+        }
+        if let Some(caps) = re_b.captures(tok) {
+            let val: f64 = caps.get(1)?.as_str().parse().ok()?;
+            if (0.1..=2_000.0).contains(&val) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves parameter size following strict priority:
+/// 1) API-reported metadata (`api_str` or `n_params`), then
+/// 2) Model ID string parsing (`*-31b-*`, `*-26B-*`, etc.).
+pub fn resolve_param_billions_with_priority(
+    api_str: Option<&str>,
+    n_params: Option<u64>,
+    model_id: &str,
+) -> (Option<f64>, Option<ParameterSizeSource>) {
+    if let Some(raw) = api_str {
+        if let Some(b) = parse_param_billions_from_api_str(raw) {
+            return (Some(b), Some(ParameterSizeSource::ApiReported));
+        }
+    }
+    if let Some(count) = n_params.filter(|&c| c >= 100_000_000) {
+        let b = (count as f64) / 1_000_000_000.0;
+        if (0.1..=2_000.0).contains(&b) {
+            return (
+                Some((b * 10.0).round() / 10.0),
+                Some(ParameterSizeSource::ApiReported),
+            );
+        }
+    }
+    if let Some(b) = parse_param_billions_from_model_id(model_id) {
+        return (Some(b), Some(ParameterSizeSource::ModelIdParsed));
+    }
+    (None, None)
 }
 
 /// Object-safe asynchronous interface for external HTTP LLM servers.
@@ -191,6 +331,38 @@ pub trait LlmProvider: Send + Sync {
         let exact = models.iter().find(|m| m.id == needle);
         let ci = exact.or_else(|| models.iter().find(|m| m.id.eq_ignore_ascii_case(needle)));
         Ok(ci.and_then(|m| m.context_length))
+    }
+
+    /// Resolves both context length and parameter size using Priority 1 (API) -> Priority 2 (ID parsing).
+    async fn resolve_model_spec(
+        &self,
+        model: &str,
+        user_ctx_fallback: u32,
+        min_required_ctx: u32,
+    ) -> CoreResult<DetectedModelSpec> {
+        let floor = MIN_CONTEXT_LIMIT.max(min_required_ctx);
+        let (context_limit, context_source) = match self.resolve_model_context_length(model).await {
+            Ok(Some(api_ctx)) if api_ctx >= floor => (api_ctx, ContextLimitSource::ApiDetected),
+            _ => (user_ctx_fallback, ContextLimitSource::UserFallback),
+        };
+        let models = self.list_models().await.unwrap_or_default();
+        let needle = model.trim();
+        let matched = models
+            .iter()
+            .find(|m| m.id == needle)
+            .or_else(|| models.iter().find(|m| m.id.eq_ignore_ascii_case(needle)));
+
+        let (parameter_billions, parameter_source) = matched
+            .and_then(|m| m.parameter_billions.map(|b| (Some(b), m.parameter_source)))
+            .unwrap_or_else(|| resolve_param_billions_with_priority(None, None, needle));
+
+        Ok(DetectedModelSpec {
+            model_id: model.to_string(),
+            context_limit,
+            context_source,
+            parameter_billions,
+            parameter_source,
+        })
     }
 }
 
@@ -416,6 +588,7 @@ where
 {
     let policy = provider.retry_policy();
     let total_attempts = 1 + policy.max_retries;
+    let max_reasoning_chars = req.sampling.max_reasoning_chars_ceiling();
 
     for attempt in 1..=total_attempts {
         if external_cancel.is_cancelled() {
@@ -443,9 +616,9 @@ where
                 if chunk.is_reasoning {
                     reasoning.push_str(&chunk.delta);
                     reasoning_chars += chunk.delta.chars().count();
-                    if reasoning_chars > MAX_REASONING_CHARS {
+                    if reasoning_chars > max_reasoning_chars {
                         abort_reason = Some(format!(
-                            "reasoning block exceeded {MAX_REASONING_CHARS} chars safety ceiling"
+                            "reasoning block exceeded {max_reasoning_chars} chars safety ceiling"
                         ));
                         child_cancel.cancel();
                     } else if let WatchdogVerdict::RepetitionDetected { reason, .. } =
@@ -656,6 +829,9 @@ mod tests {
                     id: "gemma-4-31b".to_string(),
                     owned_by: None,
                     context_length: self.reported,
+                    parameter_billions: None,
+                    parameter_source: None,
+                    is_loaded: false,
                 }])
             }
         }
@@ -711,5 +887,37 @@ mod tests {
         .await;
         assert_eq!(failed.context_limit, 20_000);
         assert_eq!(failed.source, ContextLimitSource::UserFallback);
+    }
+
+    #[test]
+    fn resolves_param_size_by_priority_api_then_model_id() {
+        // 1st priority: API string overrides model ID
+        let (b1, s1) =
+            resolve_param_billions_with_priority(Some("26.2B"), None, "custom-model-31b");
+        assert_eq!(b1, Some(26.2));
+        assert_eq!(s1, Some(ParameterSizeSource::ApiReported));
+
+        // 1st priority: n_params count
+        let (b2, s2) = resolve_param_billions_with_priority(None, Some(31_000_000_000), "local");
+        assert_eq!(b2, Some(31.0));
+        assert_eq!(s2, Some(ParameterSizeSource::ApiReported));
+
+        // 2nd priority: model ID patterns (*-31b-*, *-26B-*, qwen2.5-72b, MoE 8x7B)
+        let (b3, s3) =
+            resolve_param_billions_with_priority(None, None, "gemma-4-31b-jang_4m-crack");
+        assert_eq!(b3, Some(31.0));
+        assert_eq!(s3, Some(ParameterSizeSource::ModelIdParsed));
+
+        let (b4, s4) = resolve_param_billions_with_priority(None, None, "my-model-26B-instruct");
+        assert_eq!(b4, Some(26.0));
+        assert_eq!(s4, Some(ParameterSizeSource::ModelIdParsed));
+
+        let (b5, _) = resolve_param_billions_with_priority(None, None, "mixtral-8x7b-v0.1.gguf");
+        assert_eq!(b5, Some(56.0));
+
+        // Non-parameter tokens like 4m or hex must not match
+        let (b6, s6) = resolve_param_billions_with_priority(None, None, "custom-jang_4m-a31b");
+        assert_eq!(b6, None);
+        assert_eq!(s6, None);
     }
 }

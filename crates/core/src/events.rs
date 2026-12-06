@@ -56,6 +56,11 @@ pub enum PipelineEvent {
         project_id: i64,
         stage: String,
     },
+    StageSkipped {
+        project_id: i64,
+        stage: String,
+        reason: String,
+    },
     Error {
         stage: String,
         recoverable: bool,
