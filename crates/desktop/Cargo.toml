@@ -20,4 +20,5 @@ anyhow.workspace = true
 tauri-build.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile.workspace = true

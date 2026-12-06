@@ -1,7 +1,7 @@
 //! Tauri IPC commands and testable service functions wrapping `narratide-core`.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use narratide_core::config::{
@@ -13,12 +13,13 @@ use narratide_core::db::models::{
 };
 use narratide_core::db::Database;
 use narratide_core::events::{EventBus, PipelineEvent};
+use narratide_core::explorer::open_directory_in_os_explorer;
 use narratide_core::export::{export_project, ExportFormat};
 use narratide_core::genre::{parse_glossary_entries, GenreCatalog, GenreProfile};
 use narratide_core::llm::retry::RetryPolicy;
 use narratide_core::llm::{
     create_provider_with_retry, resolve_effective_context_limit, ContextLimitSource, LlmProvider,
-    ProviderHealth, ResolvedContextLimit,
+    ModelInfo, ParameterSizeSource, ProviderHealth, ResolvedContextLimit,
 };
 use narratide_core::logging::{default_log_dir, inspect_error_logs, log_error, ErrorLogSummary};
 use narratide_core::memory::budget::TokenEstimator;
@@ -29,13 +30,16 @@ use narratide_core::pipeline::proofread::{
     proofread_all_chapters_cancellable, proofread_chapter_cancellable, ProofreadConfig,
 };
 use narratide_core::pipeline::synopsis::{
-    create_project_workspace_with_glossary, generate_synopsis, resolve_project_identity,
-    save_synopsis_direct,
+    create_project_workspace_with_glossary, generate_synopsis,
+    resolve_project_identity_with_profile, save_synopsis_direct,
 };
 use narratide_core::pipeline::treatment::{generate_treatments_cancellable, import_treatment_yaml};
 use narratide_core::pipeline::PipelineContext;
+use narratide_core::profile_catalog::{
+    builtin_model_profiles, sanitize_profile_id, ModelProfileCatalog, ProfileShareFormat,
+};
 use narratide_core::prompt::PromptEngine;
-use narratide_core::settings::{default_config_dir, AppSettings};
+use narratide_core::settings::{default_config_dir, resolve_workspace_dir, AppSettings};
 use narratide_core::storage::ProjectStorage;
 use narratide_core::updater::{
     check_for_update, download_and_apply_update, UpdateCheckResult, UpdateInstallResult,
@@ -54,7 +58,44 @@ pub struct AppDefaultsDto {
     pub max_chapter_chars: u32,
     pub recommended_chapters: u32,
     pub max_chapters: u32,
-    pub profiles: Vec<(&'static str, ModelProfile)>,
+    pub profiles: Vec<(String, ModelProfile)>,
+}
+
+/// Result of verifying the LLM server, resolving model specs, and matching parameter ranges.
+#[derive(Debug, Clone, Serialize)]
+pub struct LlmEnvironmentProbeDto {
+    pub ok: bool,
+    pub provider: LlmProviderKind,
+    pub base_url: String,
+    pub available_models: Vec<String>,
+    pub models: Vec<ModelInfo>,
+    pub selected_model: String,
+    pub context_limit: u32,
+    pub context_limit_source: String,
+    pub parameter_billions: Option<f64>,
+    pub parameter_source: Option<String>,
+    pub selected_profile_id: String,
+    pub matching_profile_ids: Vec<String>,
+    pub ambiguous_profile_match: bool,
+    pub detail: String,
+}
+
+/// Optional stage-range and stage-toggle inputs for `run_full_auto`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FullAutoOptionsInput {
+    pub start_stage: Option<u8>,
+    pub end_stage: Option<u8>,
+    pub include_overlap_audit: Option<bool>,
+    pub include_proofread: Option<bool>,
+    pub export_txt: Option<bool>,
+}
+
+/// Exported JSON/YAML bundle payload returned to the Desktop UI.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExportedModelProfilesDto {
+    pub file_path: String,
+    pub format: String,
+    pub content: String,
 }
 
 /// Summary card for a discovered project directory inside the workspace.
@@ -168,6 +209,13 @@ fn make_provider_from_settings(
 
 #[tauri::command]
 pub fn get_app_defaults() -> AppDefaultsDto {
+    let profiles = ModelProfileCatalog::load_from_dir(&default_config_dir())
+        .map(|c| c.list().to_vec())
+        .unwrap_or_else(|_| builtin_model_profiles())
+        .into_iter()
+        .map(|p| (p.id.clone(), p))
+        .collect();
+
     AppDefaultsDto {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         default_min_chars: DEFAULT_CHAPTER_MIN_CHARS,
@@ -175,12 +223,138 @@ pub fn get_app_defaults() -> AppDefaultsDto {
         max_chapter_chars: MAX_CHAPTER_CHARS,
         recommended_chapters: RECOMMENDED_CHAPTERS,
         max_chapters: MAX_CHAPTERS,
-        profiles: vec![
-            ("small", ModelProfile::small()),
-            ("medium", ModelProfile::medium_gemma4_31b()),
-            ("large", ModelProfile::large()),
-        ],
+        profiles,
     }
+}
+
+#[tauri::command]
+pub fn open_project_folder(project_dir: String) -> Result<String, String> {
+    let resolved = resolve_workspace_dir(&project_dir);
+    let target = if Path::new(project_dir.trim()).is_absolute() {
+        Path::new(project_dir.trim()).to_path_buf()
+    } else {
+        resolved
+    };
+    open_directory_in_os_explorer(&target)
+        .map(|p| p.display().to_string())
+        .map_err(|e| map_cmd_err("open_project_folder", e))
+}
+
+#[tauri::command]
+pub fn open_genres_folder() -> Result<String, String> {
+    let cfg_dir = default_config_dir();
+    let _ = GenreCatalog::load_from_dir(&cfg_dir);
+    open_directory_in_os_explorer(&cfg_dir)
+        .map(|p| p.display().to_string())
+        .map_err(|e| map_cmd_err("open_genres_folder", e))
+}
+
+#[tauri::command]
+pub fn open_glossaries_folder(genre_id: Option<String>) -> Result<String, String> {
+    let cfg_dir = default_config_dir();
+    let catalog = GenreCatalog::load_from_dir(&cfg_dir)
+        .map_err(|e| map_cmd_err("open_glossaries_folder", e))?;
+    let target = genre_id
+        .as_deref()
+        .and_then(|id| catalog.find(id))
+        .and_then(|g| {
+            catalog
+                .resolve_glossary_path(g)
+                .parent()
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| cfg_dir.join("glossaries"));
+    open_directory_in_os_explorer(&target)
+        .map(|p| p.display().to_string())
+        .map_err(|e| map_cmd_err("open_glossaries_folder", e))
+}
+
+#[tauri::command]
+pub fn open_model_profiles_folder() -> Result<String, String> {
+    let cfg_dir = default_config_dir();
+    let _ = ModelProfileCatalog::load_from_dir(&cfg_dir);
+    open_directory_in_os_explorer(&cfg_dir)
+        .map(|p| p.display().to_string())
+        .map_err(|e| map_cmd_err("open_model_profiles_folder", e))
+}
+
+#[tauri::command]
+pub fn list_model_profiles() -> Result<Vec<ModelProfile>, String> {
+    list_model_profiles_inner(&default_config_dir())
+        .map_err(|e| map_cmd_err("list_model_profiles", e))
+}
+
+#[tauri::command]
+pub fn create_model_profile(profile: ModelProfile) -> Result<ModelProfile, String> {
+    create_model_profile_inner(&default_config_dir(), profile)
+        .map_err(|e| map_cmd_err("create_model_profile", e))
+}
+
+#[tauri::command]
+pub async fn update_model_profile(
+    profile: ModelProfile,
+    active_project_dir: Option<String>,
+) -> Result<ModelProfile, String> {
+    let proj_path = active_project_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    update_model_profile_inner(&default_config_dir(), profile, proj_path.as_deref())
+        .await
+        .map_err(|e| map_cmd_err("update_model_profile", e))
+}
+
+#[tauri::command]
+pub fn delete_model_profile(id: String) -> Result<Vec<ModelProfile>, String> {
+    delete_model_profile_inner(&default_config_dir(), &id)
+        .map_err(|e| map_cmd_err("delete_model_profile", e))
+}
+
+#[tauri::command]
+pub fn reset_builtin_model_profile(id: String) -> Result<ModelProfile, String> {
+    reset_builtin_model_profile_inner(&default_config_dir(), &id)
+        .map_err(|e| map_cmd_err("reset_builtin_model_profile", e))
+}
+
+#[tauri::command]
+pub fn export_model_profiles(
+    profile_id: Option<String>,
+    format: String,
+) -> Result<ExportedModelProfilesDto, String> {
+    export_model_profiles_inner(&default_config_dir(), profile_id.as_deref(), &format)
+        .map_err(|e| map_cmd_err("export_model_profiles", e))
+}
+
+#[tauri::command]
+pub fn import_model_profiles(
+    content: String,
+    format_hint: Option<String>,
+) -> Result<Vec<ModelProfile>, String> {
+    import_model_profiles_inner(&default_config_dir(), &content, format_hint.as_deref())
+        .map_err(|e| map_cmd_err("import_model_profiles", e))
+}
+
+#[tauri::command]
+pub async fn probe_llm_environment(
+    provider: LlmProviderKind,
+    base_url: String,
+    preferred_model: Option<String>,
+    user_fallback_ctx: u32,
+    api_key: Option<String>,
+) -> Result<LlmEnvironmentProbeDto, String> {
+    let p = create_provider_with_retry(provider, &base_url, api_key, RetryPolicy::none())
+        .map_err(|e| map_cmd_err("probe_llm_environment", e))?;
+    probe_llm_environment_with_provider(
+        p.as_ref(),
+        provider,
+        &base_url,
+        preferred_model.as_deref(),
+        user_fallback_ctx,
+        &default_config_dir(),
+    )
+    .await
+    .map_err(|e| map_cmd_err("probe_llm_environment", e))
 }
 
 #[tauri::command]
@@ -280,7 +454,8 @@ pub async fn check_llm_health(
 pub async fn list_workspace_projects(
     workspace_dir: String,
 ) -> Result<Vec<WorkspaceProjectItem>, String> {
-    list_workspace_projects_inner(Path::new(&workspace_dir))
+    let resolved = resolve_workspace_dir(&workspace_dir);
+    list_workspace_projects_inner(&resolved)
         .await
         .map_err(|e| map_cmd_err("list_workspace_projects", e))
 }
@@ -471,6 +646,7 @@ pub async fn run_draft(
 pub async fn run_full_auto(
     state: tauri::State<'_, AppState>,
     project_dir: String,
+    options: Option<FullAutoOptionsInput>,
     api_key: Option<String>,
 ) -> Result<FullAutoResult, String> {
     let (_guard, cancel) = state.begin_operation()?;
@@ -486,7 +662,16 @@ pub async fn run_full_auto(
         prompts: &prompts,
         events: &state.events,
     };
-    run_full_auto_pipeline(&ctx, project.id, &FullAutoConfig::default(), cancel)
+    let opts = options.unwrap_or_default();
+    let cfg = FullAutoConfig {
+        start_stage: opts.start_stage.unwrap_or(1),
+        end_stage: opts.end_stage.unwrap_or(6),
+        include_overlap_audit: opts.include_overlap_audit.unwrap_or(true),
+        include_proofread: opts.include_proofread.unwrap_or(true),
+        export_txt: opts.export_txt.unwrap_or(true),
+        ..Default::default()
+    };
+    run_full_auto_pipeline(&ctx, project.id, &cfg, cancel)
         .await
         .map_err(|e| map_cmd_err("run_full_auto", e))
 }
@@ -626,6 +811,206 @@ pub(crate) fn save_app_settings_inner(
     Ok(settings)
 }
 
+pub(crate) fn list_model_profiles_inner(config_dir: &Path) -> anyhow::Result<Vec<ModelProfile>> {
+    let catalog = ModelProfileCatalog::load_from_dir(config_dir)?;
+    Ok(catalog.list().to_vec())
+}
+
+pub(crate) fn create_model_profile_inner(
+    config_dir: &Path,
+    profile: ModelProfile,
+) -> anyhow::Result<ModelProfile> {
+    let mut catalog = ModelProfileCatalog::load_from_dir(config_dir)?;
+    Ok(catalog.create_custom(profile)?)
+}
+
+pub(crate) async fn update_model_profile_inner(
+    config_dir: &Path,
+    profile: ModelProfile,
+    active_project_dir: Option<&Path>,
+) -> anyhow::Result<ModelProfile> {
+    let mut catalog = ModelProfileCatalog::load_from_dir(config_dir)?;
+    let updated = catalog.update_existing(profile)?;
+
+    if let Some(proj_dir) = active_project_dir {
+        if proj_dir.join("project.toml").is_file() {
+            let storage = ProjectStorage::new(proj_dir);
+            if let Ok(mut cfg) = storage.read_project_toml() {
+                if cfg.model_profile.id.eq_ignore_ascii_case(&updated.id) {
+                    cfg.model_profile = updated.clone();
+                    if cfg.validate().is_ok() {
+                        let _ = storage.write_project_toml(&cfg);
+                        if let Ok(db) = Database::connect(&storage.db_path()).await {
+                            if let Ok(project) = db.get_project_by_slug(&cfg.slug).await {
+                                if let Ok(json_str) = serde_json::to_string(&updated) {
+                                    let _ = db
+                                        .update_project_model_profile(project.id, &json_str)
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(updated)
+}
+
+pub(crate) fn delete_model_profile_inner(
+    config_dir: &Path,
+    id: &str,
+) -> anyhow::Result<Vec<ModelProfile>> {
+    let mut catalog = ModelProfileCatalog::load_from_dir(config_dir)?;
+    catalog.delete(id)?;
+    Ok(catalog.list().to_vec())
+}
+
+pub(crate) fn reset_builtin_model_profile_inner(
+    config_dir: &Path,
+    id: &str,
+) -> anyhow::Result<ModelProfile> {
+    let mut catalog = ModelProfileCatalog::load_from_dir(config_dir)?;
+    Ok(catalog.reset_builtin(id)?)
+}
+
+pub(crate) fn export_model_profiles_inner(
+    config_dir: &Path,
+    profile_id: Option<&str>,
+    format: &str,
+) -> anyhow::Result<ExportedModelProfilesDto> {
+    let catalog = ModelProfileCatalog::load_from_dir(config_dir)?;
+    let fmt = ProfileShareFormat::from_str_name(format)?;
+    let file_stem = match profile_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => {
+            let clean = sanitize_profile_id(id);
+            format!(
+                "narratide-profile-{}",
+                if clean.is_empty() { "custom" } else { &clean }
+            )
+        }
+        None => "narratide-profiles-all".to_string(),
+    };
+    let out_path = config_dir
+        .join("exports")
+        .join(format!("{file_stem}.{}", fmt.extension()));
+    let (saved_path, content) = catalog.export_to_file(profile_id, fmt, &out_path)?;
+    Ok(ExportedModelProfilesDto {
+        file_path: saved_path.display().to_string(),
+        format: fmt.extension().to_string(),
+        content,
+    })
+}
+
+pub(crate) fn import_model_profiles_inner(
+    config_dir: &Path,
+    content: &str,
+    format_hint: Option<&str>,
+) -> anyhow::Result<Vec<ModelProfile>> {
+    let mut catalog = ModelProfileCatalog::load_from_dir(config_dir)?;
+    let hint = match format_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(ProfileShareFormat::from_str_name(raw)?),
+        None => None,
+    };
+    Ok(catalog.import_from_str(content, hint)?)
+}
+
+pub(crate) async fn probe_llm_environment_with_provider(
+    provider: &dyn LlmProvider,
+    kind: LlmProviderKind,
+    base_url: &str,
+    preferred_model: Option<&str>,
+    user_fallback_ctx: u32,
+    config_dir: &Path,
+) -> anyhow::Result<LlmEnvironmentProbeDto> {
+    let mut models = provider.list_models().await?;
+    if models.is_empty() {
+        anyhow::bail!("LLM 서버에 로드되거나 사용 가능한 모델이 없습니다.");
+    }
+
+    let available_models: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+    let pref = preferred_model.map(str::trim).filter(|s| !s.is_empty());
+    let selected_model = pref
+        .and_then(|needle| {
+            models
+                .iter()
+                .find(|m| m.id == needle)
+                .or_else(|| models.iter().find(|m| m.id.eq_ignore_ascii_case(needle)))
+                .map(|m| m.id.clone())
+        })
+        .or_else(|| models.iter().find(|m| m.is_loaded).map(|m| m.id.clone()))
+        .unwrap_or_else(|| models[0].id.clone());
+
+    let fallback_ctx = user_fallback_ctx.max(2_048);
+    let spec = provider
+        .resolve_model_spec(&selected_model, fallback_ctx, 512)
+        .await?;
+
+    if let Some(m) = models.iter_mut().find(|m| m.id == selected_model) {
+        if spec.context_source == ContextLimitSource::ApiDetected {
+            m.context_length = Some(spec.context_limit);
+        }
+        if m.parameter_billions.is_none() {
+            m.parameter_billions = spec.parameter_billions;
+            m.parameter_source = spec.parameter_source;
+        }
+    }
+
+    let catalog = ModelProfileCatalog::load_from_dir(config_dir)?;
+    let matches = spec
+        .parameter_billions
+        .map(|b| catalog.match_by_param_size(b))
+        .unwrap_or_default();
+
+    let (matching_profile_ids, selected_profile_id, ambiguous_profile_match) = if matches.len() > 1
+    {
+        let ids: Vec<String> = matches.iter().map(|p| p.id.clone()).collect();
+        let first = ids[0].clone();
+        (ids, first, true)
+    } else if matches.len() == 1 {
+        let id = matches[0].id.clone();
+        (vec![id.clone()], id, false)
+    } else {
+        let fallback_id = if catalog.find("medium").is_some() {
+            "medium".to_string()
+        } else {
+            catalog
+                .list()
+                .first()
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| "medium".to_string())
+        };
+        (vec![fallback_id.clone()], fallback_id, false)
+    };
+
+    let context_limit_source = match spec.context_source {
+        ContextLimitSource::ApiDetected => "api_detected".to_string(),
+        ContextLimitSource::UserFallback => "user_fallback".to_string(),
+    };
+    let parameter_source = spec.parameter_source.map(|s| match s {
+        ParameterSizeSource::ApiReported => "api_reported".to_string(),
+        ParameterSizeSource::ModelIdParsed => "model_id_parsed".to_string(),
+    });
+
+    Ok(LlmEnvironmentProbeDto {
+        ok: true,
+        provider: kind,
+        base_url: base_url.to_string(),
+        detail: format!("connected ({} models)", available_models.len()),
+        available_models,
+        models,
+        selected_model,
+        context_limit: spec.context_limit,
+        context_limit_source,
+        parameter_billions: spec.parameter_billions,
+        parameter_source,
+        selected_profile_id,
+        matching_profile_ids,
+        ambiguous_profile_match,
+    })
+}
+
 pub(crate) fn list_genres_inner(config_dir: &Path) -> anyhow::Result<Vec<GenreProfile>> {
     let catalog = GenreCatalog::load_from_dir(config_dir)?;
     Ok(catalog.list().to_vec())
@@ -746,14 +1131,11 @@ pub(crate) async fn create_project_with_provider(
 ) -> anyhow::Result<CreatedProjectDto> {
     let auto_generated_title = input.title.trim().is_empty();
     let auto_generated_slug = input.slug.trim().is_empty();
-    let workspace_path = Path::new(&input.workspace_dir);
+    let workspace_path = resolve_workspace_dir(&input.workspace_dir);
     let prompts = PromptEngine::new();
 
-    let model_profile = match input.profile.as_str() {
-        "small" => ModelProfile::small(),
-        "large" => ModelProfile::large(),
-        _ => ModelProfile::medium_gemma4_31b(),
-    };
+    let profile_catalog = ModelProfileCatalog::load_from_dir(config_dir)?;
+    let model_profile = profile_catalog.resolve_or_builtin(&input.profile);
 
     let (resolved_ctx, ctx_source) = match context_probe_provider {
         Some(probe) => {
@@ -773,12 +1155,13 @@ pub(crate) async fn create_project_with_provider(
         None => (input.context_limit, "user_fallback".to_string()),
     };
 
-    let identity = resolve_project_identity(
+    let identity = resolve_project_identity_with_profile(
         identity_provider,
         &prompts,
-        workspace_path,
+        &workspace_path,
         &input.model,
         resolved_ctx,
+        Some(&model_profile),
         &input.topic_prompt,
         Some(&input.title),
         Some(&input.slug),
@@ -1000,8 +1383,6 @@ fn _unused_bus_check(_bus: &EventBus) {}
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
     use narratide_core::db::models::{ChapterStatus, NewChapter, NewRevisionPatch, PatchCategory};
     use narratide_core::settings::AppLanguage;
@@ -1188,5 +1569,90 @@ mod tests {
 
         let after_del = delete_genre_inner(&cfg_dir, "academy").unwrap();
         assert_eq!(after_del.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn desktop_backend_validates_explorer_and_manages_model_profiles() {
+        use narratide_core::explorer::validate_directory_path;
+        use std::sync::Arc;
+        use tokio::sync::mpsc;
+
+        let tmp = tempdir().unwrap();
+        let cfg_dir = tmp.path().join("config");
+
+        // Explorer validation must reject nonexistent folders.
+        assert!(validate_directory_path(&tmp.path().join("missing-project")).is_err());
+        assert!(validate_directory_path(tmp.path()).is_ok());
+
+        // Custom profile creation, duplicate name rejection, and overlapping range match.
+        let mut custom = ModelProfile::medium_gemma4_31b();
+        custom.id = String::new();
+        custom.name = "Custom 30B Range".to_string();
+        custom.min_param_b = 25.0;
+        custom.max_param_b = 35.0;
+        let created = create_model_profile_inner(&cfg_dir, custom.clone()).unwrap();
+        assert_eq!(created.id, "custom-30b-range");
+        assert!(create_model_profile_inner(&cfg_dir, custom).is_err());
+
+        // Export JSON + YAML and import into a second config dir.
+        let exported =
+            export_model_profiles_inner(&cfg_dir, Some("custom-30b-range"), "json").unwrap();
+        assert!(Path::new(&exported.file_path).is_file());
+        let cfg_dir2 = tmp.path().join("config2");
+        let imported = import_model_profiles_inner(&cfg_dir2, &exported.content, None).unwrap();
+        assert_eq!(imported.len(), 1);
+        assert!(import_model_profiles_inner(&cfg_dir2, &exported.content, None).is_err());
+
+        // Probe environment with a mock provider reporting a 31B model -> matches both medium and custom.
+        struct MockProbeProvider;
+        #[async_trait::async_trait]
+        impl LlmProvider for MockProbeProvider {
+            async fn generate_stream(
+                &self,
+                _req: narratide_core::llm::LlmRequest,
+                _tx: mpsc::Sender<narratide_core::llm::StreamChunk>,
+                _cancel: CancellationToken,
+            ) -> narratide_core::error::CoreResult<narratide_core::llm::LlmResponseMeta>
+            {
+                unreachable!()
+            }
+            async fn generate_json_raw(
+                &self,
+                _req: narratide_core::llm::LlmRequest,
+                _schema_name: &str,
+                _json_schema: serde_json::Value,
+            ) -> narratide_core::error::CoreResult<(String, narratide_core::llm::LlmResponseMeta)>
+            {
+                unreachable!()
+            }
+            async fn health_check(&self) -> narratide_core::error::CoreResult<ProviderHealth> {
+                unreachable!()
+            }
+            async fn list_models(&self) -> narratide_core::error::CoreResult<Vec<ModelInfo>> {
+                Ok(vec![ModelInfo {
+                    id: "gemma-4-31b-it".to_string(),
+                    owned_by: Some("lmstudio".to_string()),
+                    context_length: Some(32_768),
+                    parameter_billions: Some(31.0),
+                    parameter_source: Some(ParameterSizeSource::ModelIdParsed),
+                    is_loaded: true,
+                }])
+            }
+        }
+
+        let probe = probe_llm_environment_with_provider(
+            &MockProbeProvider,
+            LlmProviderKind::OpenAiCompat,
+            "http://127.0.0.1:1234/v1",
+            None,
+            24_576,
+            &cfg_dir,
+        )
+        .await
+        .unwrap();
+        assert!(probe.ambiguous_profile_match);
+        assert_eq!(probe.matching_profile_ids.len(), 2);
+        assert_eq!(probe.context_limit, 32_768);
+        let _ = Arc::new(probe);
     }
 }
