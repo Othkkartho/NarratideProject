@@ -64,22 +64,36 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
             target_name: windows-x86_64
+          - os: macos-latest
+            target_name: macos-universal
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Rust toolchain (Windows)
+        if: matrix.os == 'windows-latest'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Rust toolchain (macOS Universal)
+        if: matrix.os == 'macos-latest'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build release binaries
+      - name: Build release binaries (Windows)
+        if: matrix.os == 'windows-latest'
         run: cargo build --release -p narratide-cli -p narratide-desktop
 
       - name: Package Windows zip archive
+        if: matrix.os == 'windows-latest'
         shell: pwsh
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -94,6 +108,86 @@ jobs:
             Copy-Item "LICENSE" "$stage/LICENSE"
           }
           Compress-Archive -Path $stage -DestinationPath "artifacts/$pkg.zip" -Force
+
+      - name: Build Universal macOS binaries (arm64 + x86_64)
+        if: matrix.os == 'macos-latest'
+        run: |
+          cargo build --release --target aarch64-apple-darwin -p narratide-cli -p narratide-desktop
+          cargo build --release --target x86_64-apple-darwin -p narratide-cli -p narratide-desktop
+          mkdir -p staging/universal
+          lipo -create \
+            target/aarch64-apple-darwin/release/narratide \
+            target/x86_64-apple-darwin/release/narratide \
+            -output staging/universal/narratide
+          lipo -create \
+            target/aarch64-apple-darwin/release/narratide-desktop \
+            target/x86_64-apple-darwin/release/narratide-desktop \
+            -output staging/universal/narratide-desktop
+          chmod +x staging/universal/narratide staging/universal/narratide-desktop
+
+      - name: Package macOS App Bundle, ZIP, and DMG
+        if: matrix.os == 'macos-latest'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target_name }}
+        run: |
+          PKG="narratide-v${VERSION}-${TARGET}"
+          APP_DIR="staging/Narratide.app"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources" artifacts staging/dmg
+
+          cp staging/universal/narratide-desktop "${APP_DIR}/Contents/MacOS/narratide-desktop"
+          cp staging/universal/narratide "${APP_DIR}/Contents/MacOS/narratide"
+
+          if [ -f "crates/desktop/icons/icon.png" ]; then
+            mkdir -p staging/icon.iconset
+            for sz in 16 32 128 256 512; do
+              sips -z $sz $sz crates/desktop/icons/icon.png --out "staging/icon.iconset/icon_${sz}x${sz}.png" >/dev/null
+              sz2=$((sz * 2))
+              sips -z $sz2 $sz2 crates/desktop/icons/icon.png --out "staging/icon.iconset/icon_${sz}x${sz}@2x.png" >/dev/null
+            done
+            iconutil -c icns staging/icon.iconset -o "${APP_DIR}/Contents/Resources/icon.icns"
+          fi
+
+          cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Narratide</string>
+            <key>CFBundleDisplayName</key>
+            <string>Narratide</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.narratide.desktop</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleExecutable</key>
+            <string>narratide-desktop</string>
+            <key>CFBundleIconFile</key>
+            <string>icon.icns</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "${APP_DIR}"
+
+          mkdir -p "staging/zip/${PKG}"
+          cp -R "${APP_DIR}" "staging/zip/${PKG}/Narratide.app"
+          cp staging/universal/narratide "staging/zip/${PKG}/narratide"
+          [ -f "LICENSE" ] && cp LICENSE "staging/zip/${PKG}/LICENSE"
+          ditto -c -k --sequesterRsrc --keepParent "staging/zip/${PKG}" "artifacts/${PKG}.zip"
+
+          cp -R "${APP_DIR}" "staging/dmg/Narratide.app"
+          cp staging/universal/narratide "staging/dmg/narratide"
+          [ -f "LICENSE" ] && cp LICENSE "staging/dmg/LICENSE"
+          ln -s /Applications "staging/dmg/Applications"
+          hdiutil create -volname "Narratide v${VERSION}" -srcfolder staging/dmg -ov -format UDZO "artifacts/${PKG}.dmg"
 
       - name: Upload portable archives
         uses: actions/upload-artifact@v7
@@ -148,8 +242,9 @@ jobs:
             "",
             "---",
             "",
-            "## 실행 방법 (압축 해제 후 바로 실행)",
-            "- **Windows (`x86_64`)**: `narratide-$tag-windows-x86_64.zip` 압축 해제 후 `narratide-desktop.exe` (GUI) 또는 `narratide.exe` (CLI) 실행 (업데이트: 앱 내 설정 -> 업데이트 확인)"
+            "## 실행 방법 (압축 해제 / 설치 후 바로 실행)",
+            "- **Windows (`x86_64`)**: `narratide-$tag-windows-x86_64.zip` 압축 해제 후 `narratide-desktop.exe` (GUI) 또는 `narratide.exe` (CLI) 실행 (업데이트: 앱 내 설정 -> 업데이트 확인)",
+            "- **macOS (`Apple Silicon + Intel Universal`)**: `narratide-$tag-macos-universal.dmg`를 마운트해 `Narratide.app`을 Applications로 복사하거나 `narratide-$tag-macos-universal.zip` 압축 해제 후 실행"
           ) -join "`n"
 
           Set-Content -Path "release-notes.md" -Value "$section`n$usage`n" -Encoding UTF8
