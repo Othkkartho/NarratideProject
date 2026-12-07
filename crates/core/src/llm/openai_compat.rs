@@ -13,9 +13,9 @@ use crate::config::LlmProviderKind;
 use crate::error::{CoreError, CoreResult};
 use crate::llm::thinking::{detect_json_runaway, strip_thinking_blocks, ThinkingStreamSplitter};
 use crate::llm::{
-    resolve_effective_context_limit, resolve_param_billions_with_priority, ChatMessage,
-    DetectedModelSpec, LlmProvider, LlmRequest, LlmResponseMeta, ModelInfo, ParameterSizeSource,
-    ProviderHealth, StreamChunk, TokenUsage,
+    filter_loaded_models, resolve_effective_context_limit, resolve_param_billions_with_priority,
+    ChatMessage, DetectedModelSpec, LlmProvider, LlmRequest, LlmResponseMeta, ModelInfo,
+    ParameterSizeSource, ProviderHealth, StreamChunk, TokenUsage,
 };
 
 /// LM Studio / OpenAI-compatible HTTP client.
@@ -57,10 +57,14 @@ impl OpenAiCompatProvider {
         }
     }
 
-    /// Strips trailing `/v1` when probing native endpoints like LM Studio `/api/v0/models`
-    /// or llama.cpp `/props`.
+    /// Strips trailing `/api/v0`, `/api/v1`, or `/v1` when probing native endpoints
+    /// like LM Studio `/api/v0/models` or llama.cpp `/props`.
     fn server_origin(&self) -> &str {
-        self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url)
+        self.base_url
+            .strip_suffix("/api/v0")
+            .or_else(|| self.base_url.strip_suffix("/api/v1"))
+            .or_else(|| self.base_url.strip_suffix("/v1"))
+            .unwrap_or(&self.base_url)
     }
 
     async fn fetch_v1_models_only(&self) -> CoreResult<Vec<ModelEntry>> {
@@ -98,8 +102,22 @@ impl OpenAiCompatProvider {
         let needle = model.trim();
         let entry = entries
             .iter()
-            .find(|m| m.id == needle)
-            .or_else(|| entries.iter().find(|m| m.id.eq_ignore_ascii_case(needle)))?;
+            .find(|m| m.id == needle && m.is_loaded_state() == Some(true))
+            .or_else(|| {
+                entries.iter().find(|m| {
+                    m.id.eq_ignore_ascii_case(needle) && m.is_loaded_state() == Some(true)
+                })
+            })
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|m| m.id == needle && m.is_loaded_state().is_none())
+            })
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|m| m.id.eq_ignore_ascii_case(needle) && m.is_loaded_state().is_none())
+            })?;
         entry.effective_context_length()
     }
 
@@ -365,6 +383,8 @@ struct ModelsListResponse {
 struct ModelEntry {
     id: String,
     owned_by: Option<String>,
+    #[serde(rename = "type")]
+    model_type: Option<String>,
     loaded_context_length: Option<u32>,
     context_length: Option<u32>,
     max_model_len: Option<u32>,
@@ -383,7 +403,28 @@ struct LlamaCppModelMeta {
 }
 
 impl ModelEntry {
+    fn is_embedding_model(&self) -> bool {
+        self.model_type.as_deref().map(str::trim).is_some_and(|t| {
+            t.eq_ignore_ascii_case("embeddings") || t.eq_ignore_ascii_case("embedding")
+        })
+    }
+
+    fn normalized_state(&self) -> Option<String> {
+        self.state
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+    }
+
+    fn is_loaded_state(&self) -> Option<bool> {
+        self.normalized_state().map(|s| s == "loaded")
+    }
+
     fn effective_context_length(&self) -> Option<u32> {
+        if self.is_loaded_state() == Some(false) {
+            return None;
+        }
         [
             self.loaded_context_length,
             self.context_length,
@@ -699,14 +740,25 @@ impl LlmProvider for OpenAiCompatProvider {
 
     async fn health_check(&self) -> CoreResult<ProviderHealth> {
         let models = self.list_models().await?;
-        let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+        let loaded = filter_loaded_models(&models)?;
+        let loaded_ids: Vec<String> = loaded.iter().map(|m| m.id.clone()).collect();
+        let has_explicit_state = models.iter().any(|m| m.state.is_some());
+        let detail = if has_explicit_state {
+            format!(
+                "connected ({} loaded / {} total models)",
+                loaded_ids.len(),
+                models.len()
+            )
+        } else {
+            format!("connected ({} models)", loaded_ids.len())
+        };
         Ok(ProviderHealth {
             ok: true,
             provider: LlmProviderKind::OpenAiCompat,
             base_url: self.base_url.clone(),
-            detail: format!("connected ({} models)", ids.len()),
-            available_models: ids,
+            available_models: loaded_ids,
             models,
+            detail,
         })
     }
 
@@ -717,33 +769,77 @@ impl LlmProvider for OpenAiCompatProvider {
             .await
             .unwrap_or_default();
 
-        Ok(v1_models
-            .into_iter()
-            .map(|m| {
-                let nat = native
-                    .iter()
-                    .find(|n| n.id == m.id)
-                    .or_else(|| native.iter().find(|n| n.id.eq_ignore_ascii_case(&m.id)));
-                let context_length = nat
-                    .and_then(ModelEntry::effective_context_length)
-                    .or_else(|| m.effective_context_length());
-                let (parameter_billions, parameter_source) = nat
-                    .map(ModelEntry::effective_param_billions)
-                    .filter(|(b, _)| b.is_some())
-                    .unwrap_or_else(|| m.effective_param_billions());
-                let is_loaded = nat
-                    .and_then(|n| n.state.as_deref())
-                    .is_some_and(|s| s.eq_ignore_ascii_case("loaded"));
-                ModelInfo {
-                    id: m.id,
-                    owned_by: m.owned_by,
-                    context_length,
-                    parameter_billions,
-                    parameter_source,
-                    is_loaded,
-                }
-            })
-            .collect())
+        let mut out: Vec<ModelInfo> = Vec::with_capacity(v1_models.len());
+        for m in v1_models {
+            let nat = native
+                .iter()
+                .find(|n| n.id == m.id && n.is_loaded_state() == Some(true))
+                .or_else(|| {
+                    native.iter().find(|n| {
+                        n.id.eq_ignore_ascii_case(&m.id) && n.is_loaded_state() == Some(true)
+                    })
+                })
+                .or_else(|| native.iter().find(|n| n.id == m.id))
+                .or_else(|| native.iter().find(|n| n.id.eq_ignore_ascii_case(&m.id)));
+
+            if m.is_embedding_model() || nat.is_some_and(ModelEntry::is_embedding_model) {
+                continue;
+            }
+
+            let state = nat
+                .and_then(ModelEntry::normalized_state)
+                .or_else(|| m.normalized_state());
+            let is_loaded = state.as_deref() == Some("loaded");
+            let context_length = nat
+                .and_then(ModelEntry::effective_context_length)
+                .or_else(|| {
+                    if state.as_deref().is_some_and(|s| s != "loaded") {
+                        None
+                    } else {
+                        m.effective_context_length()
+                    }
+                });
+            let (parameter_billions, parameter_source) = nat
+                .map(ModelEntry::effective_param_billions)
+                .filter(|(b, _)| b.is_some())
+                .unwrap_or_else(|| m.effective_param_billions());
+
+            out.push(ModelInfo {
+                id: m.id,
+                owned_by: m.owned_by,
+                context_length,
+                parameter_billions,
+                parameter_source,
+                state,
+                is_loaded,
+            });
+        }
+
+        for n in native {
+            if n.is_embedding_model() || n.is_loaded_state() != Some(true) {
+                continue;
+            }
+            if out
+                .iter()
+                .any(|existing| existing.id.eq_ignore_ascii_case(&n.id))
+            {
+                continue;
+            }
+            let state = n.normalized_state();
+            let context_length = n.effective_context_length();
+            let (parameter_billions, parameter_source) = n.effective_param_billions();
+            out.push(ModelInfo {
+                id: n.id,
+                owned_by: n.owned_by,
+                context_length,
+                parameter_billions,
+                parameter_source,
+                state,
+                is_loaded: true,
+            });
+        }
+
+        Ok(out)
     }
 
     async fn resolve_model_context_length(&self, model: &str) -> CoreResult<Option<u32>> {
@@ -1289,5 +1385,114 @@ mod tests {
             spec.parameter_source,
             Some(ParameterSizeSource::ApiReported)
         );
+    }
+
+    #[tokio::test]
+    async fn list_loaded_models_filters_by_state_loaded_and_excludes_unloaded_and_embeddings() {
+        // Case 1: /v1/models + /api/v0/models with unloaded, loaded, and embedding entries
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let (req_line, _) = read_http_request(&mut sock).await;
+                let body = if req_line.starts_with("GET /v1/models") {
+                    r#"{"data":[{"id":"gemma-4-31b-jang_4m-crack","owned_by":"lmstudio"},{"id":"qwen3-30b-a3b","owned_by":"lmstudio"},{"id":"text-embed","owned_by":"lmstudio"}]}"#
+                } else {
+                    r#"{"data":[{"id":"gemma-4-31b-jang_4m-crack","type":"llm","state":"not-loaded","max_context_length":131072},{"id":"qwen3-30b-a3b","type":"llm","state":"loaded","loaded_context_length":32768,"params_string":"30B"},{"id":"text-embed","type":"embeddings","state":"loaded"}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let provider = OpenAiCompatProvider::new(format!("http://{addr}/v1"), None).unwrap();
+        let loaded = provider.list_loaded_models().await.unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "qwen3-30b-a3b");
+        assert_eq!(loaded[0].context_length, Some(32_768));
+        assert_eq!(loaded[0].state.as_deref(), Some("loaded"));
+        assert!(loaded[0].is_loaded);
+
+        let all = provider.list_models().await.unwrap();
+        assert_eq!(all.len(), 2); // embedding excluded
+        let unloaded = all
+            .iter()
+            .find(|m| m.id == "gemma-4-31b-jang_4m-crack")
+            .unwrap();
+        assert!(!unloaded.is_loaded);
+        assert_eq!(unloaded.context_length, None);
+
+        // Case 2: All entries have state == "not-loaded" -> Validation error
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener2.accept().await else {
+                    break;
+                };
+                let (req_line, _) = read_http_request(&mut sock).await;
+                let body = if req_line.starts_with("GET /v1/models") {
+                    r#"{"data":[{"id":"gemma-4-31b-jang_4m-crack"}]}"#
+                } else {
+                    r#"{"data":[{"id":"gemma-4-31b-jang_4m-crack","state":"not-loaded","max_context_length":131072}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let p2 = OpenAiCompatProvider::new(format!("http://{addr2}/v1"), None).unwrap();
+        match p2.list_loaded_models().await {
+            Err(CoreError::Validation(msg)) => assert!(msg.contains("로딩된 모델이 없습니다")),
+            other => panic!("expected no-loaded-model error, got {other:?}"),
+        }
+        match p2.health_check().await {
+            Err(CoreError::Validation(msg)) => assert!(msg.contains("로딩된 모델이 없습니다")),
+            other => panic!("expected health_check no-loaded-model error, got {other:?}"),
+        }
+
+        // Case 3: /v1/models carries "state" directly while /api/v0/models returns 404
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener3.accept().await else {
+                    break;
+                };
+                let (req_line, _) = read_http_request(&mut sock).await;
+                if req_line.starts_with("GET /v1/models") {
+                    let body = r#"{"data":[{"id":"unloaded-v1","state":"not-loaded"},{"id":"loaded-v1","state":"loaded","loaded_context_length":40960}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    sock.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+
+        let p3 = OpenAiCompatProvider::new(format!("http://{addr3}/v1"), None).unwrap();
+        let loaded3 = p3.list_loaded_models().await.unwrap();
+        assert_eq!(loaded3.len(), 1);
+        assert_eq!(loaded3[0].id, "loaded-v1");
+        assert_eq!(loaded3[0].context_length, Some(40_960));
     }
 }

@@ -18,6 +18,7 @@ use narratide_core::genre::{GenreCatalog, GenreProfile};
 use narratide_core::llm::retry::RetryPolicy;
 use narratide_core::llm::{
     create_provider_with_retry, resolve_effective_context_limit, ContextLimitSource, LlmProvider,
+    NO_LOADED_MODEL_ERROR,
 };
 use narratide_core::logging::{install_panic_hook, log_error, ErrorFileLayer};
 use narratide_core::pipeline::auto::{run_full_auto_pipeline, FullAutoConfig};
@@ -151,8 +152,9 @@ enum Commands {
         provider: ProviderArg,
         #[arg(long, default_value = "http://127.0.0.1:1234/v1")]
         base_url: String,
-        #[arg(long, default_value = "gemma-4-31b")]
-        model: String,
+        /// Model ID (auto-detects the `state: "loaded"` model from the LLM server when omitted).
+        #[arg(long)]
+        model: Option<String>,
         /// Fallback context limit used when the LLM server API does not expose model context size.
         #[arg(long, default_value_t = 24_576)]
         context_limit: u32,
@@ -484,6 +486,25 @@ async fn run() -> anyhow::Result<()> {
                 api_key.clone(),
                 RetryPolicy::none(),
             )?;
+            let needs_live_llm = title.as_deref().map(str::trim).unwrap_or("").is_empty()
+                || slug.as_deref().map(str::trim).unwrap_or("").is_empty()
+                || full_auto;
+            let explicit_model = model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let model = match explicit_model {
+                Some(m) => m,
+                None => match probe_provider.list_loaded_models().await {
+                    Ok(loaded) if !loaded.is_empty() => loaded[0].id.clone(),
+                    Ok(_) if needs_live_llm => {
+                        bail!("{NO_LOADED_MODEL_ERROR}");
+                    }
+                    Err(err) if needs_live_llm => return Err(err.into()),
+                    _ => "gemma-4-31b".to_string(),
+                },
+            };
             let resolved_ctx = resolve_effective_context_limit(
                 probe_provider.as_ref(),
                 &model,
@@ -492,10 +513,7 @@ async fn run() -> anyhow::Result<()> {
             )
             .await;
 
-            let llm_provider = if title.as_deref().map(str::trim).unwrap_or("").is_empty()
-                || slug.as_deref().map(str::trim).unwrap_or("").is_empty()
-                || full_auto
-            {
+            let llm_provider = if needs_live_llm {
                 Some(provider_from_settings(
                     &settings,
                     provider_kind,
@@ -950,12 +968,14 @@ async fn cmd_doctor(
     api_key: Option<String>,
 ) -> anyhow::Result<()> {
     let provider = create_provider_with_retry(kind, base_url, api_key, RetryPolicy::none())?;
-    let health = provider.health_check().await?;
+    let mut health = provider.health_check().await?;
+    let loaded = provider.list_loaded_models().await?;
+    health.available_models = loaded.iter().map(|m| m.id.clone()).collect();
     if settings.language == AppLanguage::En {
         println!("Connection : {}", if health.ok { "OK" } else { "FAILED" });
         println!("Provider   : {:?} ({})", health.provider, health.base_url);
         println!("Detail     : {}", health.detail);
-        println!("Models     : {:?}", health.available_models);
+        println!("Loaded     : {:?}", health.available_models);
     } else {
         println!(
             "연결 상태 : {}",
@@ -963,7 +983,16 @@ async fn cmd_doctor(
         );
         println!("프로바이더: {:?} ({})", health.provider, health.base_url);
         println!("세부 정보 : {}", health.detail);
-        println!("모델 목록 : {:?}", health.available_models);
+        println!("로드된 모델: {:?}", health.available_models);
+    }
+    if health.models.iter().any(|m| m.state.is_some()) {
+        for m in &health.models {
+            println!(
+                "  - {} [state={}]",
+                m.id,
+                m.state.as_deref().unwrap_or("unknown")
+            );
+        }
     }
     Ok(())
 }

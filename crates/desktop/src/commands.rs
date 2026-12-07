@@ -19,7 +19,7 @@ use narratide_core::genre::{parse_glossary_entries, GenreCatalog, GenreProfile};
 use narratide_core::llm::retry::RetryPolicy;
 use narratide_core::llm::{
     create_provider_with_retry, resolve_effective_context_limit, ContextLimitSource, LlmProvider,
-    ModelInfo, ParameterSizeSource, ProviderHealth, ResolvedContextLimit,
+    ModelInfo, ParameterSizeSource, ProviderHealth, ResolvedContextLimit, NO_LOADED_MODEL_ERROR,
 };
 use narratide_core::logging::{default_log_dir, inspect_error_logs, log_error, ErrorLogSummary};
 use narratide_core::memory::budget::TokenEstimator;
@@ -42,7 +42,8 @@ use narratide_core::prompt::PromptEngine;
 use narratide_core::settings::{default_config_dir, resolve_workspace_dir, AppSettings};
 use narratide_core::storage::ProjectStorage;
 use narratide_core::updater::{
-    check_for_update, download_and_apply_update, UpdateCheckResult, UpdateInstallResult,
+    check_for_update, download_and_apply_update, resolve_restart_executable, UpdateCheckResult,
+    UpdateInstallResult,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -392,6 +393,30 @@ pub async fn apply_app_update(check: UpdateCheckResult) -> Result<UpdateInstallR
 }
 
 #[tauri::command]
+pub fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
+    let current = std::env::current_exe().map_err(|e| map_cmd_err("restart_app", e))?;
+    let target_exe = resolve_restart_executable(&current);
+    if !target_exe.is_file() {
+        return Err(map_cmd_err(
+            "restart_app",
+            format!("restart executable not found: {}", target_exe.display()),
+        ));
+    }
+
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    std::process::Command::new(&target_exe)
+        .args(&args)
+        .spawn()
+        .map_err(|e| map_cmd_err("restart_app", e))?;
+
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        app.exit(0);
+    });
+    Ok(())
+}
+
+#[tauri::command]
 pub fn list_genres() -> Result<Vec<GenreProfile>, String> {
     list_genres_inner(&default_config_dir()).map_err(|e| map_cmd_err("list_genres", e))
 }
@@ -445,9 +470,16 @@ pub async fn check_llm_health(
 ) -> Result<ProviderHealth, String> {
     let p = create_provider_with_retry(provider, base_url, api_key, RetryPolicy::none())
         .map_err(|e| map_cmd_err("check_llm_health", e))?;
-    p.health_check()
+    let mut health = p
+        .health_check()
         .await
-        .map_err(|e| map_cmd_err("check_llm_health", e))
+        .map_err(|e| map_cmd_err("check_llm_health", e))?;
+    let loaded = p
+        .list_loaded_models()
+        .await
+        .map_err(|e| map_cmd_err("check_llm_health", e))?;
+    health.available_models = loaded.iter().map(|m| m.id.clone()).collect();
+    Ok(health)
 }
 
 #[tauri::command]
@@ -924,9 +956,9 @@ pub(crate) async fn probe_llm_environment_with_provider(
     user_fallback_ctx: u32,
     config_dir: &Path,
 ) -> anyhow::Result<LlmEnvironmentProbeDto> {
-    let mut models = provider.list_models().await?;
+    let mut models = provider.list_loaded_models().await?;
     if models.is_empty() {
-        anyhow::bail!("LLM 서버에 로드되거나 사용 가능한 모델이 없습니다.");
+        anyhow::bail!("{NO_LOADED_MODEL_ERROR}");
     }
 
     let available_models: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
@@ -939,7 +971,6 @@ pub(crate) async fn probe_llm_environment_with_provider(
                 .or_else(|| models.iter().find(|m| m.id.eq_ignore_ascii_case(needle)))
                 .map(|m| m.id.clone())
         })
-        .or_else(|| models.iter().find(|m| m.is_loaded).map(|m| m.id.clone()))
         .unwrap_or_else(|| models[0].id.clone());
 
     let fallback_ctx = user_fallback_ctx.max(2_048);
@@ -997,7 +1028,7 @@ pub(crate) async fn probe_llm_environment_with_provider(
         ok: true,
         provider: kind,
         base_url: base_url.to_string(),
-        detail: format!("connected ({} models)", available_models.len()),
+        detail: format!("connected ({} loaded models)", available_models.len()),
         available_models,
         models,
         selected_model,
@@ -1635,6 +1666,7 @@ mod tests {
                     context_length: Some(32_768),
                     parameter_billions: Some(31.0),
                     parameter_source: Some(ParameterSizeSource::ModelIdParsed),
+                    state: Some("loaded".to_string()),
                     is_loaded: true,
                 }])
             }
@@ -1654,5 +1686,108 @@ mod tests {
         assert_eq!(probe.matching_profile_ids.len(), 2);
         assert_eq!(probe.context_limit, 32_768);
         let _ = Arc::new(probe);
+    }
+
+    #[tokio::test]
+    async fn probe_llm_environment_selects_state_loaded_model_and_rejects_all_unloaded() {
+        use tokio::sync::mpsc;
+
+        struct MixedStateProvider {
+            all_unloaded: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for MixedStateProvider {
+            async fn generate_stream(
+                &self,
+                _req: narratide_core::llm::LlmRequest,
+                _tx: mpsc::Sender<narratide_core::llm::StreamChunk>,
+                _cancel: CancellationToken,
+            ) -> narratide_core::error::CoreResult<narratide_core::llm::LlmResponseMeta>
+            {
+                unreachable!()
+            }
+
+            async fn generate_json_raw(
+                &self,
+                _req: narratide_core::llm::LlmRequest,
+                _schema_name: &str,
+                _json_schema: serde_json::Value,
+            ) -> narratide_core::error::CoreResult<(String, narratide_core::llm::LlmResponseMeta)>
+            {
+                unreachable!()
+            }
+
+            async fn health_check(&self) -> narratide_core::error::CoreResult<ProviderHealth> {
+                unreachable!()
+            }
+
+            async fn list_models(&self) -> narratide_core::error::CoreResult<Vec<ModelInfo>> {
+                if self.all_unloaded {
+                    return Ok(vec![ModelInfo {
+                        id: "gemma-4-31b-jang_4m-crack".to_string(),
+                        owned_by: Some("lmstudio".to_string()),
+                        context_length: None,
+                        parameter_billions: Some(31.0),
+                        parameter_source: Some(ParameterSizeSource::ModelIdParsed),
+                        state: Some("not-loaded".to_string()),
+                        is_loaded: false,
+                    }]);
+                }
+                Ok(vec![
+                    ModelInfo {
+                        id: "gemma-4-31b-jang_4m-crack".to_string(),
+                        owned_by: Some("lmstudio".to_string()),
+                        context_length: None,
+                        parameter_billions: Some(31.0),
+                        parameter_source: Some(ParameterSizeSource::ModelIdParsed),
+                        state: Some("not-loaded".to_string()),
+                        is_loaded: false,
+                    },
+                    ModelInfo {
+                        id: "qwen3-14b-it".to_string(),
+                        owned_by: Some("lmstudio".to_string()),
+                        context_length: Some(32_768),
+                        parameter_billions: Some(14.0),
+                        parameter_source: Some(ParameterSizeSource::ModelIdParsed),
+                        state: Some("loaded".to_string()),
+                        is_loaded: true,
+                    },
+                ])
+            }
+        }
+
+        let tmp = tempdir().unwrap();
+        let cfg_dir = tmp.path().join("config");
+
+        // Even if preferred_model is the unloaded gemma model, probe must select only state == "loaded".
+        let probe = probe_llm_environment_with_provider(
+            &MixedStateProvider {
+                all_unloaded: false,
+            },
+            LlmProviderKind::OpenAiCompat,
+            "http://127.0.0.1:1234/v1",
+            Some("gemma-4-31b-jang_4m-crack"),
+            24_576,
+            &cfg_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe.selected_model, "qwen3-14b-it");
+        assert_eq!(probe.available_models, vec!["qwen3-14b-it"]);
+        assert_eq!(probe.selected_profile_id, "small");
+
+        // When every model has state == "not-loaded", probe must fail.
+        let err = probe_llm_environment_with_provider(
+            &MixedStateProvider { all_unloaded: true },
+            LlmProviderKind::OpenAiCompat,
+            "http://127.0.0.1:1234/v1",
+            None,
+            24_576,
+            &cfg_dir,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("loaded"));
     }
 }
