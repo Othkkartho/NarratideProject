@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{ModelProfile, SamplingPreset};
+use crate::config::ModelProfile;
 use crate::db::models::{
     BeatStatus, Chapter, ChapterStatus, DynamicCharacterState, NewArcSummary, NewGenerationRun,
     NewPlotThread, PlotThreadStatus, ProjectStage,
@@ -300,11 +300,8 @@ pub async fn draft_chapter(
             let prompt = ctx.prompts.render("beat_draft.j2", prompt_val)?;
             let prompt_chars = TokenEstimator::count_chars(&prompt);
 
-            let sampling = if attempt == 1 {
-                SamplingPreset::prose(profile.safe_output_tokens)
-            } else {
-                SamplingPreset::backoff(profile.safe_output_tokens)
-            };
+            let sampling =
+                profile.sampling_for_stage4_prose(project.context_limit as u32, attempt > 1);
 
             let req = LlmRequest {
                 model: project.llm_model.clone(),
@@ -432,7 +429,8 @@ pub async fn draft_chapter(
                         ChatMessage::system(project.system_prompt.clone()),
                         ChatMessage::user(cont_prompt),
                     ],
-                    sampling: SamplingPreset::prose(profile.safe_output_tokens),
+                    sampling: profile
+                        .sampling_for_stage4_prose(project.context_limit as u32, false),
                     num_ctx: Some(project.context_limit as u32),
                     stop: Vec::new(),
                 };
@@ -498,7 +496,8 @@ pub async fn draft_chapter(
                         ChatMessage::system(project.system_prompt.clone()),
                         ChatMessage::user(exp_prompt),
                     ],
-                    sampling: SamplingPreset::prose(profile.safe_output_tokens),
+                    sampling: profile
+                        .sampling_for_stage4_prose(project.context_limit as u32, false),
                     num_ctx: Some(project.context_limit as u32),
                     stop: Vec::new(),
                 };
@@ -740,7 +739,7 @@ pub async fn extract_post_chapter_cancellable(
             ),
             ChatMessage::user(prompt),
         ],
-        sampling: SamplingPreset::extraction(profile.safe_output_tokens.min(2048)),
+        sampling: profile.sampling_for_stage4_extract(project.context_limit as u32),
         num_ctx: Some(project.context_limit as u32),
         stop: Vec::new(),
     };
@@ -912,7 +911,7 @@ pub async fn generate_arc_summary_cancellable(
             ),
             ChatMessage::user(prompt),
         ],
-        sampling: SamplingPreset::extraction(profile.safe_output_tokens.min(1536)),
+        sampling: profile.sampling_for_stage4_extract(project.context_limit as u32),
         num_ctx: Some(project.context_limit as u32),
         stop: Vec::new(),
     };

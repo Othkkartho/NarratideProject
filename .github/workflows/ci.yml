@@ -16,9 +16,13 @@ env:
 
 jobs:
   check-and-test:
-    name: Format, Clippy, and Test (Windows)
-    runs-on: windows-latest
+    name: Format, Clippy, and Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ windows-latest, macos-latest ]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6

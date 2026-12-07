@@ -27,13 +27,14 @@ use narratide_core::pipeline::proofread::{
     proofread_all_chapters_cancellable, proofread_chapter_cancellable, ProofreadConfig,
 };
 use narratide_core::pipeline::synopsis::{
-    create_project_workspace_with_glossary, generate_synopsis, resolve_project_identity,
-    sync_synopsis_from_file,
+    create_project_workspace_with_glossary, generate_synopsis,
+    resolve_project_identity_with_profile, sync_synopsis_from_file,
 };
 use narratide_core::pipeline::treatment::{generate_treatments_cancellable, import_treatment_yaml};
 use narratide_core::pipeline::PipelineContext;
+use narratide_core::profile_catalog::{ModelProfileCatalog, ProfileShareFormat};
 use narratide_core::prompt::PromptEngine;
-use narratide_core::settings::{AppLanguage, AppSettings};
+use narratide_core::settings::{resolve_workspace_dir, AppLanguage, AppSettings};
 use narratide_core::storage::ProjectStorage;
 use narratide_core::updater::{check_for_update, cleanup_old_binaries, download_and_apply_update};
 use tokio_util::sync::CancellationToken;
@@ -68,10 +69,9 @@ impl From<ProviderArg> for LlmProviderKind {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum ProfileArg {
-    Small,
-    Medium,
-    Large,
+enum ProfileShareFormatArg {
+    Json,
+    Yaml,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -107,6 +107,12 @@ enum Commands {
         action: GenresAction,
     },
 
+    /// Manage model profiles (stage settings, parameter ranges, JSON/YAML sharing).
+    Profiles {
+        #[command(subcommand)]
+        action: ProfilesAction,
+    },
+
     /// Manage global app settings (language, retry policy, GitHub releases updates).
     Settings {
         #[command(subcommand)]
@@ -139,8 +145,8 @@ enum Commands {
         min_chars: u32,
         #[arg(long, default_value_t = DEFAULT_CHAPTER_MAX_CHARS)]
         max_chars: u32,
-        #[arg(long, value_enum, default_value = "medium")]
-        profile: ProfileArg,
+        #[arg(long, default_value = "medium")]
+        profile: String,
         #[arg(long, value_enum, default_value = "openai-compat")]
         provider: ProviderArg,
         #[arg(long, default_value = "http://127.0.0.1:1234/v1")]
@@ -157,9 +163,24 @@ enum Commands {
         /// Automatically run Stages 1 through 6 end-to-end after initialization.
         #[arg(long)]
         full_auto: bool,
+        /// First stage to execute when `--full-auto` is set (`1..=6`).
+        #[arg(long, default_value_t = 1)]
+        start_stage: u8,
+        /// Last stage to execute when `--full-auto` is set (`1..=6`).
+        #[arg(long, default_value_t = 6)]
+        end_stage: u8,
+        /// Skip Stage 5A overlap audit during `--full-auto`.
+        #[arg(long)]
+        skip_audit: bool,
+        /// Skip Stage 5B proofreading during `--full-auto`.
+        #[arg(long)]
+        skip_proofread: bool,
+        /// Skip Stage 6 export during `--full-auto`.
+        #[arg(long)]
+        skip_export: bool,
     },
 
-    /// Run or resume Full-Auto pipeline (Stages 2 → 6) on an existing project.
+    /// Run or resume Full-Auto pipeline (configurable stages 1 → 6) on an existing project.
     Auto {
         #[arg(long)]
         project_dir: PathBuf,
@@ -167,6 +188,16 @@ enum Commands {
         api_key: Option<String>,
         #[arg(long)]
         show_thinking: bool,
+        #[arg(long, default_value_t = 1)]
+        start_stage: u8,
+        #[arg(long, default_value_t = 6)]
+        end_stage: u8,
+        #[arg(long)]
+        skip_audit: bool,
+        #[arg(long)]
+        skip_proofread: bool,
+        #[arg(long)]
+        skip_export: bool,
     },
 
     /// Show project stage, episode statuses, plot threads, and audit/revision counts.
@@ -294,6 +325,28 @@ enum GenresAction {
 }
 
 #[derive(Debug, Subcommand)]
+enum ProfilesAction {
+    /// List all registered built-in and custom model profiles.
+    List,
+    /// Export one or all model profiles to JSON or YAML.
+    Export {
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, value_enum, default_value = "json")]
+        format: ProfileShareFormatArg,
+        #[arg(long)]
+        out_file: Option<PathBuf>,
+    },
+    /// Import model profile(s) from a JSON or YAML file.
+    Import {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long, value_enum)]
+        format: Option<ProfileShareFormatArg>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum SettingsAction {
     /// Show current application settings (`./config/settings.toml`).
     Show,
@@ -311,6 +364,8 @@ enum SettingsAction {
         workspace_dir: Option<String>,
         #[arg(long)]
         auto_check_updates: Option<bool>,
+        #[arg(long)]
+        allow_edit_detected_model_info: Option<bool>,
     },
     /// Check GitHub Releases for a newer version.
     CheckUpdate,
@@ -350,6 +405,7 @@ async fn run() -> anyhow::Result<()> {
             api_key,
         } => cmd_doctor(&settings, provider.into(), &base_url, api_key).await?,
         Commands::Genres { action } => cmd_genres(&settings, action)?,
+        Commands::Profiles { action } => cmd_profiles(action)?,
         Commands::Settings { action } => cmd_settings(action).await?,
         Commands::Init {
             slug,
@@ -371,9 +427,14 @@ async fn run() -> anyhow::Result<()> {
             workspace_dir,
             api_key,
             full_auto,
+            start_stage,
+            end_stage,
+            skip_audit,
+            skip_proofread,
+            skip_export,
         } => {
             let workspace_dir = workspace_dir
-                .unwrap_or_else(|| PathBuf::from(settings.default_workspace_dir.clone()));
+                .unwrap_or_else(|| resolve_workspace_dir(&settings.default_workspace_dir));
             let catalog = GenreCatalog::load_default()?;
             let matched_genre = catalog.find(&genre).cloned();
             let (genre_id, genre_display) = match &matched_genre {
@@ -407,11 +468,13 @@ async fn run() -> anyhow::Result<()> {
                         .filter(|c| !c.trim().is_empty()),
                 };
 
-            let model_profile = match profile {
-                ProfileArg::Small => ModelProfile::small(),
-                ProfileArg::Medium => ModelProfile::medium_gemma4_31b(),
-                ProfileArg::Large => ModelProfile::large(),
-            };
+            let model_profile = ModelProfileCatalog::load_default()
+                .map(|c| c.resolve_or_builtin(&profile))
+                .unwrap_or_else(|_| match profile.to_ascii_lowercase().as_str() {
+                    "small" => ModelProfile::small(),
+                    "large" => ModelProfile::large(),
+                    _ => ModelProfile::medium_gemma4_31b(),
+                });
             let provider_kind: LlmProviderKind = provider.into();
             let prompts = PromptEngine::new();
             let cancel = install_ctrl_c_cancel();
@@ -443,12 +506,13 @@ async fn run() -> anyhow::Result<()> {
                 None
             };
 
-            let identity = resolve_project_identity(
+            let identity = resolve_project_identity_with_profile(
                 llm_provider.as_deref(),
                 &prompts,
                 &workspace_dir,
                 &model,
                 resolved_ctx.context_limit,
+                Some(&model_profile),
                 &topic_prompt,
                 title.as_deref(),
                 slug.as_deref(),
@@ -524,9 +588,15 @@ async fn run() -> anyhow::Result<()> {
                     prompts: &prompts,
                     events: &events,
                 };
-                let summary =
-                    run_full_auto_pipeline(&ctx, project.id, &FullAutoConfig::default(), cancel)
-                        .await?;
+                let auto_cfg = FullAutoConfig {
+                    start_stage,
+                    end_stage,
+                    include_overlap_audit: !skip_audit,
+                    include_proofread: !skip_proofread,
+                    export_txt: !skip_export,
+                    ..Default::default()
+                };
+                let summary = run_full_auto_pipeline(&ctx, project.id, &auto_cfg, cancel).await?;
                 println!(
                     "\nFull-Auto completed: {} ({} drafted, {} proofread, exports {:?})",
                     summary.title,
@@ -550,6 +620,11 @@ async fn run() -> anyhow::Result<()> {
             project_dir,
             api_key,
             show_thinking,
+            start_stage,
+            end_stage,
+            skip_audit,
+            skip_proofread,
+            skip_export,
         } => {
             let (db, storage, project, prompts, events) = load_project(&project_dir).await?;
             let provider = provider_from_settings(
@@ -567,9 +642,15 @@ async fn run() -> anyhow::Result<()> {
                 prompts: &prompts,
                 events: &events,
             };
-            let summary =
-                run_full_auto_pipeline(&ctx, project.id, &FullAutoConfig::default(), cancel)
-                    .await?;
+            let auto_cfg = FullAutoConfig {
+                start_stage,
+                end_stage,
+                include_overlap_audit: !skip_audit,
+                include_proofread: !skip_proofread,
+                export_txt: !skip_export,
+                ..Default::default()
+            };
+            let summary = run_full_auto_pipeline(&ctx, project.id, &auto_cfg, cancel).await?;
             println!(
                 "\nFull-Auto completed: {} ({} drafted, {} proofread, exports {:?})",
                 summary.title,
@@ -979,16 +1060,89 @@ fn cmd_genres(settings: &AppSettings, action: GenresAction) -> anyhow::Result<()
     Ok(())
 }
 
+fn cmd_profiles(action: ProfilesAction) -> anyhow::Result<()> {
+    let mut catalog = ModelProfileCatalog::load_default()?;
+    match action {
+        ProfilesAction::List => {
+            for p in catalog.list() {
+                let kind = if p.builtin { "builtin" } else { "custom" };
+                let stages = p.resolved_stage_configs();
+                println!(
+                    "- [{}] {} [{}] ({:.1}B~{:.1}B) | beat={}c | S2 think={} S4 think={}",
+                    p.id,
+                    p.name,
+                    kind,
+                    p.min_param_b,
+                    p.max_param_b,
+                    p.target_chars_per_beat,
+                    stages.stage_2_synopsis.enable_thinking,
+                    stages.stage_4_drafting.enable_thinking
+                );
+            }
+        }
+        ProfilesAction::Export {
+            id,
+            format,
+            out_file,
+        } => {
+            let fmt = match format {
+                ProfileShareFormatArg::Json => ProfileShareFormat::Json,
+                ProfileShareFormatArg::Yaml => ProfileShareFormat::Yaml,
+            };
+            if let Some(path) = out_file {
+                let (saved, _) = catalog.export_to_file(id.as_deref(), fmt, &path)?;
+                println!("Exported model profiles -> {}", saved.display());
+            } else {
+                let text = catalog.export_to_string(id.as_deref(), fmt)?;
+                println!("{text}");
+            }
+        }
+        ProfilesAction::Import { file, format } => {
+            let raw = std::fs::read_to_string(&file)
+                .with_context(|| format!("failed to read profile file {}", file.display()))?;
+            let hint = format.map(|f| match f {
+                ProfileShareFormatArg::Json => ProfileShareFormat::Json,
+                ProfileShareFormatArg::Yaml => ProfileShareFormat::Yaml,
+            });
+            let imported = catalog.import_from_str(&raw, hint)?;
+            println!("Imported {} model profile(s):", imported.len());
+            for p in imported {
+                println!("- [{}] {}", p.id, p.name);
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn cmd_settings(action: SettingsAction) -> anyhow::Result<()> {
     let mut settings = AppSettings::load_default();
     match action {
         SettingsAction::Show => {
-            println!("language            : {}", settings.language.as_code());
-            println!("ai_retry_count      : {}", settings.ai_retry_count);
-            println!("ai_retry_backoff_ms : {}", settings.ai_retry_backoff_ms);
-            println!("github_repo         : {}", settings.github_repo);
-            println!("default_workspace   : {}", settings.default_workspace_dir);
-            println!("auto_check_updates  : {}", settings.auto_check_updates);
+            println!(
+                "language                       : {}",
+                settings.language.as_code()
+            );
+            println!(
+                "ai_retry_count                 : {}",
+                settings.ai_retry_count
+            );
+            println!(
+                "ai_retry_backoff_ms            : {}",
+                settings.ai_retry_backoff_ms
+            );
+            println!("github_repo                    : {}", settings.github_repo);
+            println!(
+                "default_workspace              : {}",
+                settings.default_workspace_dir
+            );
+            println!(
+                "auto_check_updates             : {}",
+                settings.auto_check_updates
+            );
+            println!(
+                "allow_edit_detected_model_info : {}",
+                settings.allow_edit_detected_model_info
+            );
         }
         SettingsAction::Set {
             language,
@@ -997,6 +1151,7 @@ async fn cmd_settings(action: SettingsAction) -> anyhow::Result<()> {
             github_repo,
             workspace_dir,
             auto_check_updates,
+            allow_edit_detected_model_info,
         } => {
             if let Some(lang) = language {
                 settings.language = AppLanguage::from_code(&lang)?;
@@ -1015,6 +1170,9 @@ async fn cmd_settings(action: SettingsAction) -> anyhow::Result<()> {
             }
             if let Some(ac) = auto_check_updates {
                 settings.auto_check_updates = ac;
+            }
+            if let Some(allow) = allow_edit_detected_model_info {
+                settings.allow_edit_detected_model_info = allow;
             }
             let path = settings.save_default()?;
             println!("Saved settings -> {}", path.display());
@@ -1250,6 +1408,9 @@ fn spawn_event_printer(events: &EventBus, show_thinking: bool) -> tokio::task::J
                 }
                 PipelineEvent::StageCompleted { stage, .. } => {
                     println!("<== Completed: {stage}");
+                }
+                PipelineEvent::StageSkipped { stage, reason, .. } => {
+                    println!("==> Skipped: {stage} ({reason})");
                 }
                 PipelineEvent::Error {
                     stage,

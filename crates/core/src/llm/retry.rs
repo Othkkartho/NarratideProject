@@ -11,7 +11,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{CoreError, CoreResult};
 use crate::llm::{
-    LlmProvider, LlmRequest, LlmResponseMeta, ModelInfo, ProviderHealth, StreamChunk,
+    DetectedModelSpec, LlmProvider, LlmRequest, LlmResponseMeta, ModelInfo, ProviderHealth,
+    StreamChunk,
 };
 
 /// Exponential backoff retry policy applied to transient LLM API/stream errors.
@@ -273,6 +274,17 @@ impl LlmProvider for RetryingProvider {
 
     async fn resolve_model_context_length(&self, model: &str) -> CoreResult<Option<u32>> {
         self.inner.resolve_model_context_length(model).await
+    }
+
+    async fn resolve_model_spec(
+        &self,
+        model: &str,
+        user_ctx_fallback: u32,
+        min_required_ctx: u32,
+    ) -> CoreResult<DetectedModelSpec> {
+        self.inner
+            .resolve_model_spec(model, user_ctx_fallback, min_required_ctx)
+            .await
     }
 }
 

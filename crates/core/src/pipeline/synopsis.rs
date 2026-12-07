@@ -147,6 +147,35 @@ pub async fn resolve_project_identity(
     requested_slug: Option<&str>,
     cancel: CancellationToken,
 ) -> CoreResult<GeneratedProjectIdentity> {
+    resolve_project_identity_with_profile(
+        provider,
+        prompts,
+        workspace_dir,
+        model,
+        context_limit,
+        None,
+        topic_prompt,
+        requested_title,
+        requested_slug,
+        cancel,
+    )
+    .await
+}
+
+/// Variant of [`resolve_project_identity`] that applies Stage 1 hyperparameters from `profile`.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_project_identity_with_profile(
+    provider: Option<&dyn LlmProvider>,
+    prompts: &PromptEngine,
+    workspace_dir: &Path,
+    model: &str,
+    context_limit: u32,
+    profile: Option<&ModelProfile>,
+    topic_prompt: &str,
+    requested_title: Option<&str>,
+    requested_slug: Option<&str>,
+    cancel: CancellationToken,
+) -> CoreResult<GeneratedProjectIdentity> {
     let req_title = requested_title.map(str::trim).filter(|s| !s.is_empty());
     let req_slug = requested_slug.map(str::trim).filter(|s| !s.is_empty());
 
@@ -172,6 +201,9 @@ pub async fn resolve_project_identity(
     let mut llm_identity: Option<GeneratedProjectIdentity> = None;
     if let Some(prov) = provider {
         let prompt = prompts.render("title_slug.j2", json!({ "topic_prompt": topic_prompt }))?;
+        let sampling = profile
+            .map(|p| p.sampling_for_stage1(context_limit))
+            .unwrap_or_else(|| SamplingPreset::extraction(256));
         let req = LlmRequest {
             model: model.to_string(),
             messages: vec![
@@ -180,7 +212,7 @@ pub async fn resolve_project_identity(
                 ),
                 ChatMessage::user(prompt),
             ],
-            sampling: SamplingPreset::extraction(256),
+            sampling,
             num_ctx: Some(context_limit),
             stop: Vec::new(),
         };
@@ -378,18 +410,13 @@ pub async fn generate_synopsis(
         }),
     )?;
 
-    let max_out = profile
-        .safe_output_tokens
-        .max(1_800)
-        .min((project.context_limit as u32) / 2);
-
     let req = LlmRequest {
         model: project.llm_model.clone(),
         messages: vec![
             ChatMessage::system(project.system_prompt.clone()),
             ChatMessage::user(prompt),
         ],
-        sampling: SamplingPreset::outline(max_out),
+        sampling: profile.sampling_for_stage2(project.context_limit as u32),
         num_ctx: Some(project.context_limit as u32),
         stop: Vec::new(),
     };

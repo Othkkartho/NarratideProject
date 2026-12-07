@@ -14,7 +14,7 @@
         <div class="brand-mark">N</div>
         <div>
           <div class="brand-title">Narratide</div>
-          <div class="brand-sub" data-i18n="brand_sub">Local LLM Studio v0.3.2</div>
+          <div class="brand-sub" data-i18n="brand_sub">Local LLM Studio v0.4.0</div>
         </div>
       </div>
 
@@ -28,6 +28,7 @@
         <select id="project-select">
           <option value="" data-i18n="select_project_opt">-- Select Project --</option>
         </select>
+        <button type="button" id="btn-open-project-folder" class="btn-secondary btn-sm" disabled data-i18n="btn_open_project_folder">Open Project Folder</button>
       </div>
 
       <nav class="nav-steps" id="nav-steps">
@@ -38,6 +39,7 @@
         <button class="nav-btn" data-tab="review" data-i18n="nav_review">5. Overlap Audit · Proofread</button>
         <button class="nav-btn" data-tab="export" data-i18n="nav_export">6. Final Export</button>
         <div class="nav-divider"></div>
+        <button class="nav-btn" data-tab="profiles" data-i18n="nav_profiles">Model Profiles</button>
         <button class="nav-btn" data-tab="genres" data-i18n="nav_genres">Genre Profiles · Glossary</button>
         <button class="nav-btn" data-tab="settings" data-i18n="nav_settings">App Settings</button>
       </nav>
@@ -105,7 +107,7 @@
               <div>
                 <div class="row-between">
                   <label for="init-genre" data-i18n="label_genre">Novel Genre Profile</label>
-                  <span id="init-glossary-summary" class="pill">Glossary: 0</span>
+                  <span id="init-glossary-summary" class="pill" data-i18n="glossary_summary_none">Glossary: none</span>
                 </div>
                 <div class="input-action-row">
                   <select id="init-genre"></select>
@@ -151,11 +153,14 @@
               <div class="grid-3">
                 <div>
                   <label data-i18n="label_profile">Model Profile (Chunking Tier)</label>
-                  <select id="init-profile">
-                    <option value="small" data-i18n="opt_small">Small (7B-14B / 8K-16K)</option>
-                    <option value="medium" selected data-i18n="opt_medium">Medium (Gemma 4 31B Default)</option>
-                    <option value="large" data-i18n="opt_large">Large (70B+ / 32K+)</option>
-                  </select>
+                  <div class="input-action-row">
+                    <select id="init-profile">
+                      <option value="small" data-i18n="opt_small">Small (1B~19.9B)</option>
+                      <option value="medium" selected data-i18n="opt_medium">Medium (20B~40B)</option>
+                      <option value="large" data-i18n="opt_large">Large (40.1B+)</option>
+                    </select>
+                    <button type="button" id="btn-manage-profiles" class="btn-secondary btn-sm" data-i18n="btn_manage_profiles">Customize</button>
+                  </div>
                 </div>
                 <div>
                   <label data-i18n="label_ctx_limit">Context Limit (n_ctx)</label>
@@ -172,10 +177,13 @@
                 </div>
               </div>
 
+              <div id="model-lock-hint" class="ctx-hint" data-i18n="model_lock_hint_unverified">Run 'Load Models &amp; Detect Context' to verify the LLM server and detect model parameters.</div>
+
               <div class="row-gap">
                 <button type="button" id="btn-probe-models" class="btn-secondary" data-action-btn data-i18n="btn_probe_models">Load Models &amp; Detect Context</button>
-                <button type="submit" id="btn-create-project" class="btn-primary" data-action-btn data-i18n="btn_create_project">Create &amp; Initialize Project</button>
+                <button type="submit" id="btn-create-project" class="btn-primary" disabled data-action-btn data-i18n="btn_create_project">Create &amp; Initialize Project</button>
               </div>
+              <div id="create-verify-hint" class="ctx-hint" data-i18n="create_verify_hint">Project creation is unlocked after 'Load Models &amp; Detect Context' succeeds.</div>
             </form>
           </div>
 
@@ -183,8 +191,40 @@
             <h2 data-i18n="workspace_projects_title">Workspace Projects &amp; Status</h2>
             <div id="workspace-projects-list" class="list-box"></div>
             <div id="project-overview-box" class="overview-box muted" data-i18n="overview_empty">Select a project to inspect detailed statistics.</div>
+            <div class="auto-options-box" style="margin-top: 10px;">
+              <div class="grid-2">
+                <div>
+                  <label for="resume-auto-start" data-i18n="label_auto_start_stage">Start Stage</label>
+                  <select id="resume-auto-start">
+                    <option value="1" data-i18n="stage_opt_1">Stage 1: Setup</option>
+                    <option value="2" selected data-i18n="stage_opt_2">Stage 2: Synopsis</option>
+                    <option value="3" data-i18n="stage_opt_3">Stage 3: Treatments</option>
+                    <option value="4" data-i18n="stage_opt_4">Stage 4: Drafting</option>
+                    <option value="5" data-i18n="stage_opt_5">Stage 5: Audit · Proofread</option>
+                    <option value="6" data-i18n="stage_opt_6">Stage 6: Export</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="resume-auto-end" data-i18n="label_auto_end_stage">End Stage</label>
+                  <select id="resume-auto-end">
+                    <option value="1" data-i18n="stage_opt_1">Stage 1: Setup</option>
+                    <option value="2" data-i18n="stage_opt_2">Stage 2: Synopsis</option>
+                    <option value="3" data-i18n="stage_opt_3">Stage 3: Treatments</option>
+                    <option value="4" data-i18n="stage_opt_4">Stage 4: Drafting</option>
+                    <option value="5" data-i18n="stage_opt_5">Stage 5: Audit · Proofread</option>
+                    <option value="6" selected data-i18n="stage_opt_6">Stage 6: Export</option>
+                  </select>
+                </div>
+              </div>
+              <div class="auto-options-toggles">
+                <label class="checkbox-inline"><input id="resume-auto-audit" type="checkbox" checked /> <span data-i18n="chk_auto_audit">Include 5A Overlap Audit</span></label>
+                <label class="checkbox-inline"><input id="resume-auto-proofread" type="checkbox" checked /> <span data-i18n="chk_auto_proofread">Include 5B Proofread</span></label>
+                <label class="checkbox-inline"><input id="resume-auto-export" type="checkbox" checked /> <span data-i18n="chk_auto_export">Include 6 Export</span></label>
+              </div>
+            </div>
             <div class="toolbar" style="margin-top: 10px; margin-bottom: 0;">
-              <button type="button" id="btn-resume-full-auto" class="btn-primary btn-sm" data-action-btn disabled data-i18n="btn_resume_full_auto">Run / Resume Full-Auto (1 → 6)</button>
+              <button type="button" id="btn-resume-full-auto" class="btn-primary btn-sm" data-action-btn disabled data-i18n="btn_resume_full_auto">Run / Resume Full-Auto</button>
+              <button type="button" id="btn-open-project-folder-card" class="btn-secondary btn-sm" disabled data-i18n="btn_open_project_folder">Open Project Folder</button>
             </div>
           </div>
         </div>
@@ -213,7 +253,7 @@
         </div>
         <div id="yaml-import-box" class="card hidden">
           <h3 data-i18n="yaml_title">YAML Treatment / Beat Import</h3>
-          <textarea id="yaml-input" class="code-editor" rows="8" placeholder="chapters:&#10;  - chapter_number: 1&#10;    title: &quot;Episode 1&quot;&#10;    target_chars: 3500&#10;    core_events: [&quot;Event 1&quot;, &quot;Event 2&quot;]"></textarea>
+          <textarea id="yaml-input" class="code-editor" rows="8" data-i18n-placeholder="ph_yaml" placeholder="chapters:&#10;  - chapter_number: 1&#10;    title: &quot;Episode 1&quot;&#10;    target_chars: 3500&#10;    core_events: [&quot;Event 1&quot;, &quot;Event 2&quot;]"></textarea>
           <button id="btn-submit-yaml" class="btn-primary btn-sm" data-action-btn data-i18n="btn_submit_yaml">Apply YAML</button>
         </div>
         <div id="treatments-list" class="chapters-grid"></div>
@@ -304,13 +344,200 @@
         </div>
       </section>
 
-      <!-- Tab 7: Genre Profiles & Glossary Manager -->
+      <!-- Tab 7: Model Profiles Manager & Sharing -->
+      <section id="tab-profiles" class="tab-panel">
+        <div class="grid-2">
+          <div class="form-stack">
+            <div class="card">
+              <div class="row-between">
+                <h2 data-i18n="profiles_list_title">Model Profiles</h2>
+                <div class="row-gap">
+                  <button type="button" id="btn-open-profiles-folder" class="btn-secondary btn-sm" data-i18n="btn_open_folder">Open Folder</button>
+                  <button type="button" id="btn-new-profile" class="btn-primary btn-sm" data-i18n="btn_new_profile">+ New Profile</button>
+                </div>
+              </div>
+              <div id="profiles-list" class="list-box" style="max-height: 290px;"></div>
+            </div>
+
+            <div class="card">
+              <h3 data-i18n="profiles_share_title">Share Model Profiles (JSON / YAML)</h3>
+              <div class="form-stack">
+                <div class="grid-2">
+                  <div>
+                    <label data-i18n="label_share_format">Format</label>
+                    <select id="profile-share-format">
+                      <option value="json" selected>JSON (.json)</option>
+                      <option value="yaml">YAML (.yaml)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label data-i18n="label_share_scope">Export Scope</label>
+                    <select id="profile-share-scope">
+                      <option value="selected" selected data-i18n="opt_share_selected">Selected Profile</option>
+                      <option value="all" data-i18n="opt_share_all">All Profiles</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="row-gap">
+                  <button type="button" id="btn-export-profiles" class="btn-secondary btn-sm" data-i18n="btn_export_profiles">Export (Save &amp; Copy)</button>
+                  <button type="button" id="btn-import-profiles-file" class="btn-secondary btn-sm" data-i18n="btn_import_profiles_file">Import from File</button>
+                  <input id="profile-import-file-input" type="file" accept=".json,.yaml,.yml" class="hidden" />
+                </div>
+                <label data-i18n="label_import_paste">Paste JSON or YAML to Import</label>
+                <textarea id="profile-import-text" class="code-editor" rows="4" data-i18n-placeholder="ph_import_profile" placeholder="Paste exported JSON or YAML model profile here..."></textarea>
+                <div class="row-gap">
+                  <button type="button" id="btn-import-profiles-text" class="btn-primary btn-sm" data-i18n="btn_import_profiles_text">Import Pasted Data</button>
+                </div>
+                <pre id="profile-share-output" class="report-pre" style="max-height: 150px;" data-i18n="share_output_placeholder">Exported JSON/YAML output and saved file path will appear here.</pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2 data-i18n="profiles_editor_title">Profile Parameters &amp; Per-Stage Settings (Stages 1 ~ 6)</h2>
+            <form id="profile-editor-form" class="form-stack">
+              <div class="grid-3">
+                <div>
+                  <label data-i18n="label_profile_name">Profile Name (Unique)</label>
+                  <input id="profile-name-input" type="text" required />
+                </div>
+                <div>
+                  <label data-i18n="label_profile_id">Profile ID</label>
+                  <input id="profile-id-input" type="text" />
+                </div>
+                <div>
+                  <label data-i18n="label_profile_type">Type</label>
+                  <input id="profile-type-input" type="text" readonly />
+                </div>
+              </div>
+
+              <div class="grid-2">
+                <div>
+                  <label data-i18n="label_min_param_b">Min Parameter Size (B)</label>
+                  <input id="profile-min-b" type="number" step="0.1" min="0.1" max="2000" value="20" required />
+                </div>
+                <div>
+                  <label data-i18n="label_max_param_b">Max Parameter Size (B)</label>
+                  <input id="profile-max-b" type="number" step="0.1" min="0.1" max="2000" value="40" required />
+                </div>
+              </div>
+
+              <div class="grid-3">
+                <div>
+                  <label data-i18n="label_safe_tokens">Safe Output Tokens</label>
+                  <input id="profile-safe-tokens" type="number" min="256" max="32768" value="2200" required />
+                </div>
+                <div>
+                  <label data-i18n="label_beat_chars">Chars / Beat</label>
+                  <input id="profile-beat-chars" type="number" min="200" max="6000" value="1150" required />
+                </div>
+                <div>
+                  <label data-i18n="label_batch_size">Treatment Batch Size</label>
+                  <input id="profile-batch-size" type="number" min="1" max="15" value="5" required />
+                </div>
+              </div>
+
+              <div class="grid-3">
+                <div>
+                  <label data-i18n="label_proof_chunk">Proofread Chunk (chars)</label>
+                  <input id="profile-proof-chunk" type="number" min="300" max="8000" value="1300" required />
+                </div>
+                <div>
+                  <label data-i18n="label_rolling_tail">Rolling Tail (chars)</label>
+                  <input id="profile-rolling-tail" type="number" min="200" max="3000" value="650" required />
+                </div>
+                <div>
+                  <label data-i18n="label_tier2_window">Tier 2 Summary Window</label>
+                  <input id="profile-tier2-window" type="number" min="1" max="20" value="4" required />
+                </div>
+              </div>
+
+              <label data-i18n="label_stage_table">Independent Per-Stage Generation Settings (Stages 1 ~ 6)</label>
+              <div class="stage-table-wrap">
+                <table class="stage-table">
+                  <thead>
+                    <tr>
+                      <th data-i18n="col_stage">Stage</th>
+                      <th data-i18n="col_think">Think</th>
+                      <th data-i18n="col_think_ratio">Think Ratio</th>
+                      <th data-i18n="col_max_tokens">Max Tokens</th>
+                      <th data-i18n="col_temp">Temp</th>
+                      <th data-i18n="col_top_p">Top-P</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td data-i18n="stage_row_1">1. Setup · Title</td>
+                      <td><input id="stage-1-think" type="checkbox" /></td>
+                      <td><input id="stage-1-ratio" type="number" min="0" max="0.90" step="0.05" value="0.30" /></td>
+                      <td><input id="stage-1-max-tokens" type="number" min="128" max="32768" step="64" value="512" /></td>
+                      <td><input id="stage-1-temp" type="number" min="0" max="2.0" step="0.05" value="0.20" /></td>
+                      <td><input id="stage-1-top-p" type="number" min="0.05" max="1.0" step="0.05" value="0.85" /></td>
+                    </tr>
+                    <tr>
+                      <td data-i18n="stage_row_2">2. Synopsis</td>
+                      <td><input id="stage-2-think" type="checkbox" /></td>
+                      <td><input id="stage-2-ratio" type="number" min="0" max="0.90" step="0.05" value="0.30" /></td>
+                      <td><input id="stage-2-max-tokens" type="number" min="128" max="32768" step="64" value="2200" /></td>
+                      <td><input id="stage-2-temp" type="number" min="0" max="2.0" step="0.05" value="0.55" /></td>
+                      <td><input id="stage-2-top-p" type="number" min="0.05" max="1.0" step="0.05" value="0.90" /></td>
+                    </tr>
+                    <tr>
+                      <td data-i18n="stage_row_3">3. Treatments</td>
+                      <td><input id="stage-3-think" type="checkbox" /></td>
+                      <td><input id="stage-3-ratio" type="number" min="0" max="0.90" step="0.05" value="0.30" /></td>
+                      <td><input id="stage-3-max-tokens" type="number" min="128" max="32768" step="64" value="2200" /></td>
+                      <td><input id="stage-3-temp" type="number" min="0" max="2.0" step="0.05" value="0.55" /></td>
+                      <td><input id="stage-3-top-p" type="number" min="0.05" max="1.0" step="0.05" value="0.90" /></td>
+                    </tr>
+                    <tr>
+                      <td data-i18n="stage_row_4">4. Drafting</td>
+                      <td><input id="stage-4-think" type="checkbox" /></td>
+                      <td><input id="stage-4-ratio" type="number" min="0" max="0.90" step="0.05" value="0.30" /></td>
+                      <td><input id="stage-4-max-tokens" type="number" min="128" max="32768" step="64" value="2200" /></td>
+                      <td><input id="stage-4-temp" type="number" min="0" max="2.0" step="0.05" value="0.78" /></td>
+                      <td><input id="stage-4-top-p" type="number" min="0.05" max="1.0" step="0.05" value="0.92" /></td>
+                    </tr>
+                    <tr>
+                      <td data-i18n="stage_row_5">5. Audit · Proofread</td>
+                      <td><input id="stage-5-think" type="checkbox" /></td>
+                      <td><input id="stage-5-ratio" type="number" min="0" max="0.90" step="0.05" value="0.30" /></td>
+                      <td><input id="stage-5-max-tokens" type="number" min="128" max="32768" step="64" value="2048" /></td>
+                      <td><input id="stage-5-temp" type="number" min="0" max="2.0" step="0.05" value="0.15" /></td>
+                      <td><input id="stage-5-top-p" type="number" min="0.05" max="1.0" step="0.05" value="0.82" /></td>
+                    </tr>
+                    <tr>
+                      <td data-i18n="stage_row_6">6. Export</td>
+                      <td><input id="stage-6-think" type="checkbox" /></td>
+                      <td><input id="stage-6-ratio" type="number" min="0" max="0.90" step="0.05" value="0.30" /></td>
+                      <td><input id="stage-6-max-tokens" type="number" min="128" max="32768" step="64" value="1024" /></td>
+                      <td><input id="stage-6-temp" type="number" min="0" max="2.0" step="0.05" value="0.20" /></td>
+                      <td><input id="stage-6-top-p" type="number" min="0.05" max="1.0" step="0.05" value="0.85" /></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="row-gap">
+                <button type="submit" id="btn-save-profile" class="btn-primary" data-i18n="btn_save_profile">Save Model Profile</button>
+                <button type="button" id="btn-reset-profile" class="btn-secondary" data-i18n="btn_reset_profile">Reset Built-in Default</button>
+                <button type="button" id="btn-delete-profile" class="btn-danger" data-i18n="btn_delete_profile">Delete Custom Profile</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 8: Genre Profiles & Glossary Manager -->
       <section id="tab-genres" class="tab-panel">
         <div class="grid-2">
           <div class="card">
             <div class="row-between">
               <h2 data-i18n="genres_list_title">Available Genres</h2>
-              <button type="button" id="btn-new-genre" class="btn-primary btn-sm" data-i18n="btn_new_genre">+ Add Custom Genre</button>
+              <div class="row-gap">
+                <button type="button" id="btn-open-genres-folder" class="btn-secondary btn-sm" data-i18n="btn_open_genres_folder">Open Genre Folder</button>
+                <button type="button" id="btn-new-genre" class="btn-primary btn-sm" data-i18n="btn_new_genre">+ Add Custom Genre</button>
+              </div>
             </div>
             <div id="genres-list" class="list-box" style="max-height: 620px;"></div>
           </div>
@@ -346,7 +573,10 @@
 
               <div class="row-between">
                 <label data-i18n="label_genre_glossary_content">Glossary Terms (term: description per line)</label>
-                <span id="genre-glossary-path" class="muted" style="font-size:11px;"></span>
+                <div class="row-gap">
+                  <span id="genre-glossary-path" class="muted" style="font-size:11px;"></span>
+                  <button type="button" id="btn-open-glossaries-folder" class="btn-secondary btn-sm" data-i18n="btn_open_glossaries_folder">Open Glossary Folder</button>
+                </div>
               </div>
               <textarea id="genre-glossary-input" class="code-editor" rows="9"></textarea>
 
@@ -386,6 +616,11 @@
                 </div>
               </div>
 
+              <label class="checkbox-inline">
+                <input id="setting-allow-edit-model" type="checkbox" />
+                <span data-i18n="chk_allow_edit_model">Allow editing detected model info</span>
+              </label>
+
               <div class="row-gap">
                 <button type="submit" id="btn-save-settings" class="btn-primary" data-i18n="btn_save_settings">Save Settings</button>
               </div>
@@ -398,7 +633,7 @@
               <div class="grid-2">
                 <div>
                   <label data-i18n="label_current_version">Current Version</label>
-                  <input id="setting-current-version" type="text" value="v0.3.2" readonly />
+                  <input id="setting-current-version" type="text" value="v0.4.0" readonly />
                 </div>
                 <div>
                   <label data-i18n="label_github_repo">GitHub Repository (owner/repo)</label>
@@ -426,7 +661,7 @@
               <button type="button" id="btn-refresh-logs" class="btn-secondary btn-sm" data-i18n="btn_refresh_logs">Refresh Logs</button>
             </div>
           </div>
-          <pre id="error-log-preview" class="report-pre" style="max-height: 240px;">No error logs recorded yet.</pre>
+          <pre id="error-log-preview" class="report-pre" style="max-height: 240px;" data-i18n="log_empty">No error logs recorded yet.</pre>
         </div>
       </section>
     </main>
@@ -437,6 +672,38 @@
     <div class="modal-card">
       <h3 data-i18n="modal_title">Choose Execution Mode</h3>
       <p id="modal-creation-summary" class="muted"></p>
+      <div class="auto-options-box">
+        <strong style="font-size: 12.5px;" data-i18n="modal_auto_range_title">Full-Auto Stage Range &amp; Options</strong>
+        <div class="grid-2">
+          <div>
+            <label for="modal-auto-start" data-i18n="label_auto_start_stage">Start Stage</label>
+            <select id="modal-auto-start">
+              <option value="1" selected data-i18n="stage_opt_1">Stage 1: Setup</option>
+              <option value="2" data-i18n="stage_opt_2">Stage 2: Synopsis</option>
+              <option value="3" data-i18n="stage_opt_3">Stage 3: Treatments</option>
+              <option value="4" data-i18n="stage_opt_4">Stage 4: Drafting</option>
+              <option value="5" data-i18n="stage_opt_5">Stage 5: Audit · Proofread</option>
+              <option value="6" data-i18n="stage_opt_6">Stage 6: Export</option>
+            </select>
+          </div>
+          <div>
+            <label for="modal-auto-end" data-i18n="label_auto_end_stage">End Stage</label>
+            <select id="modal-auto-end">
+              <option value="1" data-i18n="stage_opt_1">Stage 1: Setup</option>
+              <option value="2" data-i18n="stage_opt_2">Stage 2: Synopsis</option>
+              <option value="3" data-i18n="stage_opt_3">Stage 3: Treatments</option>
+              <option value="4" data-i18n="stage_opt_4">Stage 4: Drafting</option>
+              <option value="5" data-i18n="stage_opt_5">Stage 5: Audit · Proofread</option>
+              <option value="6" selected data-i18n="stage_opt_6">Stage 6: Export</option>
+            </select>
+          </div>
+        </div>
+        <div class="auto-options-toggles">
+          <label class="checkbox-inline"><input id="modal-auto-audit" type="checkbox" checked /> <span data-i18n="chk_auto_audit">Include 5A Overlap Audit</span></label>
+          <label class="checkbox-inline"><input id="modal-auto-proofread" type="checkbox" checked /> <span data-i18n="chk_auto_proofread">Include 5B Proofread</span></label>
+          <label class="checkbox-inline"><input id="modal-auto-export" type="checkbox" checked /> <span data-i18n="chk_auto_export">Include 6 Export</span></label>
+        </div>
+      </div>
       <div class="mode-choices">
         <button type="button" id="btn-mode-full-auto" class="mode-choice mode-choice-primary">
           <strong data-i18n="btn_mode_auto_title">Full-Auto Execution (Stages 1 → 6)</strong>

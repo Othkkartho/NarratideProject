@@ -474,7 +474,8 @@ fn extract_archive(archive_path: &Path, extract_dir: &Path) -> CoreResult<()> {
 }
 
 fn collect_known_binaries(root: &Path) -> CoreResult<Vec<(String, PathBuf)>> {
-    let mut found = Vec::new();
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_names = std::collections::HashSet::<String>::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for entry in fs::read_dir(&dir)? {
@@ -486,7 +487,7 @@ fn collect_known_binaries(root: &Path) -> CoreResult<Vec<(String, PathBuf)>> {
             }
             if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
                 let lower = name.to_ascii_lowercase();
-                if KNOWN_BINARY_NAMES.contains(&lower.as_str()) {
+                if KNOWN_BINARY_NAMES.contains(&lower.as_str()) && seen_names.insert(lower) {
                     found.push((name.to_string(), path));
                 }
             }

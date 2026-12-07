@@ -30,11 +30,9 @@ pub struct ErrorLogSummary {
     pub latest_tail: String,
 }
 
-/// Returns `<current_working_dir>/log`.
+/// Returns `<default_app_root_dir>/log`.
 pub fn default_log_dir() -> PathBuf {
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("log")
+    crate::settings::default_app_root_dir().join("log")
 }
 
 /// Writes an error entry to `<log_dir>/error-YYYY-MM-DD.log`, creating `log_dir` lazily.
