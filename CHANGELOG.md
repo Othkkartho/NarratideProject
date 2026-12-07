@@ -1,6 +1,12 @@
 # Changelog
 
-## [0.4.3] - 2026-12-07
+## [0.5.0] - 2026-12-07
+
+### Changed
+- **Unified Stage 5 Proofreading & Revision (`crates/core`, `crates/desktop`, `crates/cli`, `prompts/`)**:
+  - Merged the former Stage 5A (`Overlap Audit`) and Stage 5B (`Surgical Proofreading`) into a single integrated **Stage 5 (`5. 퇴고` / `5. Proofread & Revise`)** execution flow.
+  - Integrated cross-episode overlap/duplication verification (`audit_chapter_overlaps_cancellable` / `audit_project_overlaps_cancellable`), deterministic intra-episode duplicate-paragraph & repeated-sentence detection (`detect_intra_chapter_repetition_hints`), foreign-script Koreanization checks, and minimal-invasive paragraph revision into `proofread_chapter` and `proofread_all_chapters_with_audit_cancellable` (`prompts/proofread_patch.j2` receives overlap & repetition alerts directly).
+  - Simplified Desktop UI (`#tab-review` and Full-Auto options) and CLI (`narratide proofread` / `narratide auto`) to expose a single unified Stage 5 (`퇴고`) control surface while keeping legacy `audit-overlap` hidden for CLI script backwards compatibility.
 
 ### Fixed
 - **Stage 4 Reasoning Watchdog False Positives & Empty-Prose Recovery (`crates/core/src/llm/`, `crates/core/src/pipeline/drafting.rs`)**:
