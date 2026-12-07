@@ -15,6 +15,8 @@ pub struct WatchdogConfig {
     pub min_sentence_chars: usize,
     /// Maximum total occurrences of an identical normalized sentence before aborting.
     pub max_sentence_repeats: usize,
+    /// Maximum consecutive identical normalized sentences that trigger an immediate abort.
+    pub max_consecutive_sentence_repeats: usize,
 }
 
 impl Default for WatchdogConfig {
@@ -25,6 +27,27 @@ impl Default for WatchdogConfig {
             window_chars: 2_000,
             min_sentence_chars: 18,
             max_sentence_repeats: 2,
+            max_consecutive_sentence_repeats: 2,
+        }
+    }
+}
+
+impl WatchdogConfig {
+    /// Relaxed thresholds calibrated for internal `<think>` reasoning streams.
+    ///
+    /// Thinking models routinely draft, quote, critique, and confirm candidate
+    /// prose sentences multiple times while planning a scene, which triggers
+    /// false positives under strict final-prose thresholds. Runaway loops are
+    /// still caught via consecutive repeats, 6x total repeats, N-gram windows,
+    /// short-period tail checks, and the per-stage reasoning char ceiling.
+    pub fn for_reasoning() -> Self {
+        Self {
+            ngram_words: 12,
+            max_ngram_repeats: 6,
+            window_chars: 2_000,
+            min_sentence_chars: 24,
+            max_sentence_repeats: 6,
+            max_consecutive_sentence_repeats: 3,
         }
     }
 }
@@ -50,6 +73,8 @@ pub struct RepetitionWatchdog {
     line_scan_cursor: usize,
     sentence_counts: HashMap<String, usize>,
     last_sentence_norm: Option<String>,
+    consecutive_sentence_repeats: usize,
+    sentence_repeat_rollback_bytes: Option<usize>,
     last_line_norm: Option<String>,
     consecutive_line_repeats: usize,
     line_repeat_rollback_bytes: Option<usize>,
@@ -66,6 +91,8 @@ impl RepetitionWatchdog {
             line_scan_cursor: 0,
             sentence_counts: HashMap::new(),
             last_sentence_norm: None,
+            consecutive_sentence_repeats: 0,
+            sentence_repeat_rollback_bytes: None,
             last_line_norm: None,
             consecutive_line_repeats: 0,
             line_repeat_rollback_bytes: None,
@@ -244,11 +271,26 @@ impl RepetitionWatchdog {
             }
 
             if self.last_sentence_norm.as_deref() == Some(norm.as_str()) {
-                self.clean_prefix_bytes = Some(sentence_start);
-                return Some(WatchdogVerdict::RepetitionDetected {
-                    reason: format!("consecutive repeated sentence detected: '{norm}'"),
-                    clean_prefix_bytes: sentence_start,
-                });
+                self.consecutive_sentence_repeats += 1;
+                if self.consecutive_sentence_repeats
+                    >= self.config.max_consecutive_sentence_repeats.max(2)
+                {
+                    let rollback = self
+                        .sentence_repeat_rollback_bytes
+                        .unwrap_or(sentence_start);
+                    self.clean_prefix_bytes = Some(rollback);
+                    return Some(WatchdogVerdict::RepetitionDetected {
+                        reason: format!(
+                            "consecutive repeated sentence detected ({} times): '{norm}'",
+                            self.consecutive_sentence_repeats
+                        ),
+                        clean_prefix_bytes: rollback,
+                    });
+                }
+            } else {
+                self.last_sentence_norm = Some(norm.clone());
+                self.consecutive_sentence_repeats = 1;
+                self.sentence_repeat_rollback_bytes = Some(sentence_end);
             }
 
             let count = self.sentence_counts.entry(norm.clone()).or_insert(0);
@@ -263,8 +305,6 @@ impl RepetitionWatchdog {
                     clean_prefix_bytes: sentence_start,
                 });
             }
-
-            self.last_sentence_norm = Some(norm);
         }
 
         None
@@ -480,5 +520,55 @@ mod tests {
             WatchdogVerdict::RepetitionDetected { .. }
         ));
         assert_eq!(wd_short.clean_text(), "도입 문장입니다.");
+    }
+
+    #[test]
+    fn reasoning_watchdog_allows_self_editing_rehearsals_but_catches_real_loops() {
+        let mut wd = RepetitionWatchdog::new(WatchdogConfig::for_reasoning());
+        let rehearsal_chunks = [
+            "도입 문장의 어조를 먼저 점검해 보자. ",
+            "기내에서 내려 두 시간이 지났지만 유나의 정장은 여전히 단정했다. ",
+            "분위기가 괜찮은데, 차가운 공항 밖 밤공기를 한 문장 덧붙일까? ",
+            "기내에서 내려 두 시간이 지났지만 유나의 정장은 여전히 단정했다. ",
+            "차가운 새벽 공기를 가르며 검은 승용차가 터미널 입구로 천천히 미끄러져 ",
+            "아니, 첫 문장 리듬은 그대로 두고 뒤 문장만 다듬자. ",
+            "기내에서 내려 두 시간이 지났지만 유나의 정장은 여전히 단정했다. ",
+            "차가운 새벽 공기를 가르며 검은 승용차가 터미널 입구로 천천히 미끄러져 ",
+            "두 번째 후보와 나란히 두고 흐름을 다시 읽어 보자. ",
+            "차가운 새벽 공기를 가르며 검은 승용차가 터미널 입구로 천천히 미끄러져 ",
+            "기내에서 내려 두 시간이 지났지만 유나의 정장은 여전히 단정했다. ",
+            "차가운 새벽 공기를 가르며 검은 승용차가 터미널 입구로 천천히 미끄러져 들어왔다.",
+        ];
+        for chunk in rehearsal_chunks {
+            assert_eq!(wd.push(chunk), WatchdogVerdict::Ok);
+        }
+
+        // 3 consecutive identical long sentences (>= 24 chars) still abort in reasoning.
+        let mut wd_consec = RepetitionWatchdog::new(WatchdogConfig::for_reasoning());
+        let repeated_sentence =
+            "검은 안개가 성벽 아래까지 조용히 밀려들기 시작했고 병사들이 숨을 죽였다. ";
+        assert_eq!(wd_consec.push(repeated_sentence), WatchdogVerdict::Ok);
+        assert_eq!(wd_consec.push(repeated_sentence), WatchdogVerdict::Ok);
+        assert!(matches!(
+            wd_consec.push(repeated_sentence),
+            WatchdogVerdict::RepetitionDetected { .. }
+        ));
+
+        // 6x repeated 12-word phrase inside the trailing window still aborts in reasoning.
+        let mut wd_ngram = RepetitionWatchdog::new(WatchdogConfig::for_reasoning());
+        let repeated_phrase =
+            " 그때 어두운 복도 끝에서 낡은 철문을 두드리는 낯선 그림자의 발소리가 천천히 다가오며";
+        for _ in 0..5 {
+            assert_eq!(wd_ngram.push(repeated_phrase), WatchdogVerdict::Ok);
+        }
+        match wd_ngram.push(repeated_phrase) {
+            WatchdogVerdict::RepetitionDetected { reason, .. } => {
+                assert!(
+                    reason.contains("12-word phrase repeated 6 times"),
+                    "unexpected abort reason: {reason}"
+                );
+            }
+            WatchdogVerdict::Ok => panic!("expected 6x 12-word phrase loop to abort"),
+        }
     }
 }

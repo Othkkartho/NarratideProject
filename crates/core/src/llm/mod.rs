@@ -681,7 +681,7 @@ where
         let stream_fut = provider.generate_stream(req.clone(), tx, child_cancel.clone());
         let consume_fut = async {
             let mut watchdog = RepetitionWatchdog::new(watchdog_cfg.clone());
-            let mut reasoning_watchdog = RepetitionWatchdog::new(watchdog_cfg.clone());
+            let mut reasoning_watchdog = RepetitionWatchdog::new(WatchdogConfig::for_reasoning());
             let mut reasoning = String::new();
             let mut reasoning_chars = 0_usize;
             let mut abort_reason: Option<String> = None;
