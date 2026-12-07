@@ -115,9 +115,27 @@ impl SamplingPreset {
         if !self.enable_thinking {
             return 6_000;
         }
-        let ratio = f64::from(Self::clamp_think_ratio(self.think_budget_ratio));
-        let est = (f64::from(self.max_tokens) * ratio * 2.5).ceil() as usize;
-        est.clamp(1_200, 24_000)
+        let ratio = f64::from(Self::clamp_think_ratio(self.think_budget_ratio)).max(0.30);
+        let est = (f64::from(self.max_tokens) * (1.0 + ratio * 3.0) * 3.0).ceil() as usize;
+        est.clamp(12_000, 36_000)
+    }
+
+    /// Computes completion token limit passed to the server (`max_tokens` / `num_predict`),
+    /// adding thinking headroom when `enable_thinking` is enabled so `<think>` tokens do not
+    /// starve the actual prose or JSON output.
+    pub fn effective_completion_max_tokens(&self, num_ctx: Option<u32>) -> u32 {
+        if !self.enable_thinking {
+            return self.max_tokens;
+        }
+        let ratio = f64::from(Self::clamp_think_ratio(self.think_budget_ratio)).clamp(0.25, 0.80);
+        let extra = ((f64::from(self.max_tokens) * ratio / (1.0 - ratio)).ceil() as u32).max(1_536);
+        let desired = self.max_tokens.saturating_add(extra);
+        if let Some(ctx) = num_ctx {
+            let cap = (ctx.saturating_mul(3) / 4).max(self.max_tokens);
+            desired.min(cap)
+        } else {
+            desired.min(16_384.max(self.max_tokens))
+        }
     }
 
     /// Returns the OpenAI-compatible `reasoning_effort` hint matching `enable_thinking` and `think_budget_ratio`.
@@ -465,7 +483,10 @@ impl ModelProfile {
     /// Returns the Stage 2 sampling preset (synopsis generation).
     pub fn sampling_for_stage2(&self, context_limit: u32) -> SamplingPreset {
         let cfg = self.resolved_stage_configs().stage_2_synopsis;
-        let max_tok = Self::clamp_stage_max_tokens(cfg.max_tokens, (context_limit / 2).max(512));
+        let max_tok = Self::clamp_stage_max_tokens(
+            cfg.max_tokens,
+            (context_limit.saturating_mul(3) / 4).max(1_024),
+        );
         let mut p = SamplingPreset::outline(max_tok);
         p.temperature = cfg.temperature;
         p.top_p = cfg.top_p;
@@ -477,7 +498,10 @@ impl ModelProfile {
     /// Returns the Stage 3 sampling preset (arc-chunked treatments).
     pub fn sampling_for_stage3(&self, context_limit: u32) -> SamplingPreset {
         let cfg = self.resolved_stage_configs().stage_3_treatment;
-        let max_tok = Self::clamp_stage_max_tokens(cfg.max_tokens, (context_limit / 2).max(512));
+        let max_tok = Self::clamp_stage_max_tokens(
+            cfg.max_tokens,
+            (context_limit.saturating_mul(3) / 4).max(1_024),
+        );
         let mut p = SamplingPreset::outline(max_tok);
         p.temperature = cfg.temperature;
         p.top_p = cfg.top_p;

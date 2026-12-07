@@ -421,6 +421,7 @@ impl LlmProvider for OllamaProvider {
         let url = format!("{}/api/chat", self.base_url);
 
         let max_reasoning = req.sampling.max_reasoning_chars_ceiling();
+        let num_predict = req.sampling.effective_completion_max_tokens(req.num_ctx);
         let body = OllamaChatRequest {
             model: &req.model,
             messages: &req.messages,
@@ -430,7 +431,7 @@ impl LlmProvider for OllamaProvider {
                 top_p: req.sampling.top_p,
                 min_p: req.sampling.min_p,
                 repeat_penalty: req.sampling.repeat_penalty,
-                num_predict: req.sampling.max_tokens,
+                num_predict,
                 num_ctx: req.num_ctx,
                 stop: &req.stop,
             },
@@ -499,6 +500,7 @@ impl LlmProvider for OllamaProvider {
         let url = format!("{}/api/chat", self.base_url);
 
         let max_reasoning = req.sampling.max_reasoning_chars_ceiling();
+        let num_predict = req.sampling.effective_completion_max_tokens(req.num_ctx);
         let body = OllamaChatRequest {
             model: &req.model,
             messages: &req.messages,
@@ -508,7 +510,7 @@ impl LlmProvider for OllamaProvider {
                 top_p: req.sampling.top_p,
                 min_p: req.sampling.min_p,
                 repeat_penalty: req.sampling.repeat_penalty,
-                num_predict: req.sampling.max_tokens,
+                num_predict,
                 num_ctx: req.num_ctx,
                 stop: &req.stop,
             },

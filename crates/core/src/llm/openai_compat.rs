@@ -29,6 +29,20 @@ pub struct OpenAiCompatProvider {
 const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const POST_FINISH_DONE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Returns `true` only for OpenAI reasoning-effort model families (`gpt-oss`, `o1`, `o3`, `o4`)
+/// that support granular `"low"`/`"medium"`/`"high"`/`"none"` `reasoning_effort` values.
+/// Most local GGUF models in LM Studio only accept binary `'on'`/`'off'` via
+/// `chat_template_kwargs.enable_thinking` and emit warnings on granular `reasoning_effort`.
+fn supports_granular_reasoning_effort(model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    if lower.contains("gpt-oss") {
+        return true;
+    }
+    lower
+        .split(['/', ':', '-', '_', '@', ' '])
+        .any(|tok| matches!(tok, "o1" | "o3" | "o4"))
+}
+
 impl OpenAiCompatProvider {
     /// Creates a provider pointing at `base_url` (typically `http://127.0.0.1:1234/v1`).
     pub fn new(base_url: impl Into<String>, api_key: Option<String>) -> CoreResult<Self> {
@@ -529,22 +543,16 @@ impl LlmProvider for OpenAiCompatProvider {
         let started = Instant::now();
         let url = format!("{}/chat/completions", self.base_url);
 
-        let (reasoning_effort, chat_template_kwargs) = if req.sampling.enable_thinking {
-            (
-                req.sampling.reasoning_effort_hint(),
-                Some(ChatTemplateKwargs {
-                    enable_thinking: true,
-                }),
-            )
+        let reasoning_effort = if supports_granular_reasoning_effort(&req.model) {
+            req.sampling.reasoning_effort_hint()
         } else {
-            (
-                Some("none"),
-                Some(ChatTemplateKwargs {
-                    enable_thinking: false,
-                }),
-            )
+            None
         };
+        let chat_template_kwargs = Some(ChatTemplateKwargs {
+            enable_thinking: req.sampling.enable_thinking,
+        });
         let max_reasoning = req.sampling.max_reasoning_chars_ceiling();
+        let completion_max_tokens = req.sampling.effective_completion_max_tokens(req.num_ctx);
 
         let body = OpenAiChatRequest {
             model: &req.model,
@@ -556,7 +564,7 @@ impl LlmProvider for OpenAiCompatProvider {
             frequency_penalty: req.sampling.frequency_penalty,
             presence_penalty: req.sampling.presence_penalty,
             repeat_penalty: req.sampling.repeat_penalty,
-            max_tokens: req.sampling.max_tokens,
+            max_tokens: completion_max_tokens,
             stop: &req.stop,
             stream_options: Some(StreamOptions {
                 include_usage: true,
@@ -619,22 +627,16 @@ impl LlmProvider for OpenAiCompatProvider {
         let started = Instant::now();
         let url = format!("{}/chat/completions", self.base_url);
 
-        let (reasoning_effort, chat_template_kwargs) = if req.sampling.enable_thinking {
-            (
-                req.sampling.reasoning_effort_hint(),
-                Some(ChatTemplateKwargs {
-                    enable_thinking: true,
-                }),
-            )
+        let reasoning_effort = if supports_granular_reasoning_effort(&req.model) {
+            req.sampling.reasoning_effort_hint()
         } else {
-            (
-                Some("none"),
-                Some(ChatTemplateKwargs {
-                    enable_thinking: false,
-                }),
-            )
+            None
         };
+        let chat_template_kwargs = Some(ChatTemplateKwargs {
+            enable_thinking: req.sampling.enable_thinking,
+        });
         let max_reasoning = req.sampling.max_reasoning_chars_ceiling();
+        let completion_max_tokens = req.sampling.effective_completion_max_tokens(req.num_ctx);
 
         let body = OpenAiChatRequest {
             model: &req.model,
@@ -646,7 +648,7 @@ impl LlmProvider for OpenAiCompatProvider {
             frequency_penalty: req.sampling.frequency_penalty,
             presence_penalty: req.sampling.presence_penalty,
             repeat_penalty: req.sampling.repeat_penalty,
-            max_tokens: req.sampling.max_tokens,
+            max_tokens: completion_max_tokens,
             stop: &req.stop,
             stream_options: Some(StreamOptions {
                 include_usage: true,
@@ -984,7 +986,7 @@ mod tests {
             let (req_line, req_body) = read_http_request(&mut sock).await;
             assert!(req_line.starts_with("POST /v1/chat/completions"));
             let req_json: serde_json::Value = serde_json::from_str(&req_body).unwrap();
-            assert_eq!(req_json["reasoning_effort"], "none");
+            assert!(req_json.get("reasoning_effort").is_none());
             assert_eq!(req_json["chat_template_kwargs"]["enable_thinking"], false);
 
             sock.write_all(
@@ -1494,5 +1496,85 @@ mod tests {
         assert_eq!(loaded3.len(), 1);
         assert_eq!(loaded3[0].id, "loaded-v1");
         assert_eq!(loaded3[0].context_length, Some(40_960));
+    }
+
+    #[tokio::test]
+    async fn omits_reasoning_effort_for_binary_thinking_models_and_includes_for_gpt_oss() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            // 1. Binary-thinking local GGUF model (e.g. ornith-1.5-35b-a3b-uncensored)
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let (_, body1) = read_http_request(&mut s1).await;
+            let json1: serde_json::Value = serde_json::from_str(&body1).unwrap();
+            assert!(json1.get("reasoning_effort").is_none());
+            assert_eq!(json1["chat_template_kwargs"]["enable_thinking"], true);
+            assert!(json1["max_tokens"].as_u64().unwrap() > 1_800);
+            let sse1 = "data: {\"choices\":[{\"delta\":{\"content\":\"완료.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse1.len(),
+                    sse1
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            drop(s1);
+
+            // 2. OpenAI gpt-oss model supports granular reasoning_effort
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let (_, body2) = read_http_request(&mut s2).await;
+            let json2: serde_json::Value = serde_json::from_str(&body2).unwrap();
+            assert_eq!(json2["reasoning_effort"], "low");
+            assert_eq!(json2["chat_template_kwargs"]["enable_thinking"], true);
+            s2.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse1.len(),
+                    sse1
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let provider = OpenAiCompatProvider::new(format!("http://{addr}/v1"), None).unwrap();
+        let mut sampling = SamplingPreset::outline(1_800);
+        sampling.enable_thinking = true;
+        sampling.think_budget_ratio = 0.30;
+
+        let req1 = LlmRequest {
+            model:
+                "dealignai/Ornith-1.5-35B-A3B-UNCENSORED-GGUF/Ornith-1.5-35B-A3B-CRACK-Q4_K_M.gguf"
+                    .to_string(),
+            messages: vec![ChatMessage::user("테스트")],
+            sampling: sampling.clone(),
+            num_ctx: Some(24_576),
+            stop: Vec::new(),
+        };
+        let (tx1, _rx1) = mpsc::channel(8);
+        let meta1 = provider
+            .generate_stream(req1, tx1, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(meta1.finish_reason, "stop");
+
+        let req2 = LlmRequest {
+            model: "openai/gpt-oss-20b".to_string(),
+            messages: vec![ChatMessage::user("테스트")],
+            sampling,
+            num_ctx: Some(24_576),
+            stop: Vec::new(),
+        };
+        let (tx2, _rx2) = mpsc::channel(8);
+        let meta2 = provider
+            .generate_stream(req2, tx2, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(meta2.finish_reason, "stop");
     }
 }

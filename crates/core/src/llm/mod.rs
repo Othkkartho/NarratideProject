@@ -518,21 +518,34 @@ impl<P: LlmProvider + ?Sized> LlmProviderExt for P {
                                 (working_req.sampling.repeat_penalty + 0.06).min(1.25);
                         }
 
+                        if meta.finish_reason == "repetition_aborted" || raw_text.trim().is_empty()
+                        {
+                            working_req.sampling.enable_thinking = false;
+                        }
+
                         if meta.finish_reason == "repetition_aborted" {
                             working_req.messages.push(ChatMessage::user(format!(
-                                "이전 응답이 반복 루프로 중단되었습니다. 최상위 키 [{}]를 사용해 각 필드를 간결한 1문장으로 채운 유효한 JSON 객체만 출력하세요.",
+                                "이전 응답이 반복 루프로 중단되었습니다. 내부 추론 없이 최상위 키 [{}]를 사용해 각 필드를 간결한 1문장으로 채운 유효한 JSON 객체만 출력하세요.",
                                 schema_keys.join(", ")
                             )));
                         } else if meta.finish_reason == "length" {
                             working_req.sampling.max_tokens =
                                 (working_req.sampling.max_tokens * 3 / 2).min(4_096);
-                            working_req.messages.push(ChatMessage::assistant(raw_text));
-                            working_req.messages.push(ChatMessage::user(
+                            if !raw_text.trim().is_empty() {
+                                working_req.messages.push(ChatMessage::assistant(raw_text));
+                            }
+                            let msg = if last_raw.trim().is_empty() {
+                                "이전 응답에서 추론(<think>)이 토큰 한도를 모두 소진해 JSON 본문이 비어 있었습니다. <think> 추론을 생략하고 즉시 완전한 JSON 객체만 출력하세요."
+                            } else {
                                 "이전 JSON 응답이 길이 제한으로 잘렸습니다. 각 필드 값을 더 간결하게 요약해 완전한 JSON 객체만 출력하세요."
-                                    .to_string(),
-                            ));
+                            };
+                            working_req
+                                .messages
+                                .push(ChatMessage::user(msg.to_string()));
                         } else {
-                            working_req.messages.push(ChatMessage::assistant(raw_text));
+                            if !raw_text.trim().is_empty() {
+                                working_req.messages.push(ChatMessage::assistant(raw_text));
+                            }
                             let struct_hint = if last_error.contains("expected struct") {
                                 "\n주의: 객체(struct)가 필요한 배열 필드에 일반 문자열을 직접 넣지 말고, 스키마에 정의된 키를 가진 JSON 객체({ ... })로 감싸서 출력하세요."
                             } else {
