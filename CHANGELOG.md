@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.3] - 2026-12-07
+
+### Fixed
+- **Stage 4 Reasoning Watchdog False Positives & Empty-Prose Recovery (`crates/core/src/llm/`, `crates/core/src/pipeline/drafting.rs`)**:
+  - Added `WatchdogConfig::max_consecutive_sentence_repeats` and `WatchdogConfig::for_reasoning()` (`ngram_words = 12`, `max_ngram_repeats = 6`, `min_sentence_chars = 24`, `max_sentence_repeats = 6`, `max_consecutive_sentence_repeats = 3`) and switched `reasoning_watchdog` in `stream_with_watchdog` to use it so normal `<think>` self-editing rehearsals no longer abort before prose output, while final prose keeps strict default thresholds and genuine reasoning loops still abort.
+  - Updated `draft_chapter` retry handling to set `enable_thinking = false` across beat retries (and subsequent continuation/length-guard passes) whenever a stream aborts inside reasoning or returns empty prose, preventing 3-attempt empty-prose failures.
+
 ## [0.4.2] - 2026-12-07
 
 ### Fixed

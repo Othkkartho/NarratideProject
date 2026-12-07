@@ -1,7 +1,7 @@
 export const TRANSLATIONS = {
   en: {
     app_title: "Narratide — Local LLM Novel Studio",
-    brand_sub: "Local LLM Studio v0.4.2",
+    brand_sub: "Local LLM Studio v0.4.3",
     workspace_path: "Workspace Path",
     btn_refresh: "Refresh",
     open_project: "Open Project",
@@ -305,7 +305,7 @@ export const TRANSLATIONS = {
   },
   ko: {
     app_title: "Narratide — 로컬 LLM 소설 스튜디오",
-    brand_sub: "로컬 LLM 스튜디오 v0.4.2",
+    brand_sub: "로컬 LLM 스튜디오 v0.4.3",
     workspace_path: "워크스페이스 경로",
     btn_refresh: "새로고침",
     open_project: "열린 프로젝트",
