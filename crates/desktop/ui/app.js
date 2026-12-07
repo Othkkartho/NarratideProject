@@ -29,7 +29,6 @@ const state = {
   running: false,
   fullAutoActive: false,
   pendingCreateInput: null,
-  skippedReviewSubsteps: { overlap: false, proofread: false },
 };
 
 const AUTO_STEPS = ["identity", "synopsis", "treatment", "drafting", "review", "export"];
@@ -1116,17 +1115,17 @@ bindStageRangeSync("modal-auto-start", "modal-auto-end");
 bindStageRangeSync("resume-auto-start", "resume-auto-end");
 
 function readAutoOptions(prefix) {
+  const includeProofread = $(`${prefix}-proofread`).checked;
   return {
     start_stage: Number($(`${prefix}-start`).value) || 1,
     end_stage: Number($(`${prefix}-end`).value) || 6,
-    include_overlap_audit: $(`${prefix}-audit`).checked,
-    include_proofread: $(`${prefix}-proofread`).checked,
+    include_overlap_audit: includeProofread,
+    include_proofread: includeProofread,
     export_txt: $(`${prefix}-export`).checked,
   };
 }
 
 function resetAutoPanel(headlineText = null) {
-  state.skippedReviewSubsteps = { overlap: false, proofread: false };
   $("full-auto-panel").classList.remove("hidden");
   $("full-auto-status").textContent = tr("auto_status_running");
   $("full-auto-status").className = "pill pill-ok";
@@ -1673,38 +1672,33 @@ $("btn-cancel-task").addEventListener("click", async () => {
   showToast(tr("toast_cancel_sent"));
 });
 
-$("btn-run-overlap").addEventListener("click", async () => {
-  if (!state.currentProjectDir) return showToast(tr("toast_select_project"), true);
-  setRunning(true, tr("badge_overlap"));
-  try {
-    const res = await invoke("run_overlap_audit", {
-      projectDir: state.currentProjectDir,
-      mode: $("audit-mode-select").value,
-      windowSize: Number($("audit-window-input").value),
-      useLlm: $("chk-audit-llm").checked,
-      apiKey: null,
-    });
-    $("overlap-report-view").textContent = res.report_text;
-    showToast(`${res.total_findings} findings / ${res.foreign_script_hits} foreign`);
-    await loadSnapshot(state.currentProjectDir);
-  } catch (err) {
-    showToast(`${err}`, true);
-  } finally {
-    setRunning(false);
-  }
-});
-
 async function triggerProofread(chapterNumber) {
   if (!state.currentProjectDir) return showToast(tr("toast_select_project"), true);
   setRunning(true, tr("badge_proofread"));
   try {
-    await invoke("run_proofread", {
+    const res = await invoke("run_proofread", {
       projectDir: state.currentProjectDir,
       chapterNumber,
       minRetention: Number($("proof-retention-input").value),
+      auditMode: $("audit-mode-select").value,
+      windowSize: Number($("audit-window-input").value),
+      useLlmAudit: $("chk-audit-llm").checked,
       apiKey: null,
     });
-    showToast(tr("toast_proofread_done"));
+    if (res && typeof res === "object") {
+      if (res.overlap_report_text) {
+        $("overlap-report-view").textContent = res.overlap_report_text;
+      }
+      showToast(
+        tr("toast_proofread_summary", {
+          chapters: res.chapters_proofread ?? 0,
+          applied: res.total_applied ?? 0,
+          findings: res.overlap_findings ?? 0,
+        }),
+      );
+    } else {
+      showToast(tr("toast_proofread_done"));
+    }
     await loadSnapshot(state.currentProjectDir);
   } catch (err) {
     showToast(`${err}`, true);
@@ -1774,11 +1768,16 @@ listen("pipeline-event", (event) => {
         step &&
         (ev.stage === "synopsis" ||
           ev.stage === "treatment" ||
-          ev.stage === "overlap_audit" ||
           ev.stage.startsWith("proofread") ||
           ev.stage === "export")
       ) {
         setAutoStepState(step, "done");
+      }
+      if (ev.stage === "full_auto") {
+        const reviewChip = document.querySelector('#full-auto-stepper .step-chip[data-step="review"]');
+        if (reviewChip && reviewChip.classList.contains("active")) {
+          setAutoStepState("review", "done");
+        }
       }
       if (
         state.currentProjectDir &&
@@ -1790,14 +1789,8 @@ listen("pipeline-event", (event) => {
   } else if (ev.type === "stage_skipped") {
     if (state.fullAutoActive) {
       appendAutoLog(tr("auto_log_stage_skipped", { stage: ev.stage, reason: ev.reason }));
-      if (ev.stage === "overlap_audit") state.skippedReviewSubsteps.overlap = true;
-      if (ev.stage === "proofread") state.skippedReviewSubsteps.proofread = true;
       const step = mapStageToAutoStep(ev.stage);
-      if (step === "review") {
-        if (state.skippedReviewSubsteps.overlap && state.skippedReviewSubsteps.proofread) {
-          setAutoStepState("review", "skipped");
-        }
-      } else if (step) {
+      if (step) {
         setAutoStepState(step, "skipped");
       }
     }
@@ -1816,11 +1809,11 @@ listen("pipeline-event", (event) => {
     }
   } else if (ev.type === "overlap_audit_result") {
     if (state.fullAutoActive) {
-      appendAutoLog(`5A (${ev.check_mode} ${ev.chapter_range}): ${ev.findings_count}`);
+      appendAutoLog(`Stage 5 Check (${ev.check_mode} ${ev.chapter_range}): ${ev.findings_count}`);
     }
   } else if (ev.type === "proofread_patch_evaluated") {
     if (state.fullAutoActive) {
-      appendAutoLog(`#${ev.chapter_number} 5B (${ev.applied_count}, ${ev.retention_ratio.toFixed(2)})`);
+      appendAutoLog(`#${ev.chapter_number} Proofread (${ev.applied_count}, ${ev.retention_ratio.toFixed(2)})`);
     }
   } else if (ev.type === "repetition_warning") {
     const targetLabel =

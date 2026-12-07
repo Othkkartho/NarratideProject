@@ -25,7 +25,7 @@ use narratide_core::pipeline::auto::{run_full_auto_pipeline, FullAutoConfig};
 use narratide_core::pipeline::drafting::{draft_all_remaining, draft_chapter};
 use narratide_core::pipeline::overlap::{audit_project_overlaps_cancellable, OverlapAuditOptions};
 use narratide_core::pipeline::proofread::{
-    proofread_all_chapters_cancellable, proofread_chapter_cancellable, ProofreadConfig,
+    proofread_all_chapters_with_audit_cancellable, proofread_chapter_cancellable, ProofreadConfig,
 };
 use narratide_core::pipeline::synopsis::{
     create_project_workspace_with_glossary, generate_synopsis,
@@ -171,10 +171,10 @@ enum Commands {
         /// Last stage to execute when `--full-auto` is set (`1..=6`).
         #[arg(long, default_value_t = 6)]
         end_stage: u8,
-        /// Skip Stage 5A overlap audit during `--full-auto`.
+        /// Skip the integrated overlap/repetition check inside Stage 5 during `--full-auto`.
         #[arg(long)]
         skip_audit: bool,
-        /// Skip Stage 5B proofreading during `--full-auto`.
+        /// Skip Stage 5 integrated proofreading (overlap check, repetition, Koreanization, revision) during `--full-auto`.
         #[arg(long)]
         skip_proofread: bool,
         /// Skip Stage 6 export during `--full-auto`.
@@ -194,8 +194,10 @@ enum Commands {
         start_stage: u8,
         #[arg(long, default_value_t = 6)]
         end_stage: u8,
+        /// Skip the integrated overlap/repetition check inside Stage 5.
         #[arg(long)]
         skip_audit: bool,
+        /// Skip Stage 5 integrated proofreading (overlap check, repetition, Koreanization, revision).
         #[arg(long)]
         skip_proofread: bool,
         #[arg(long)]
@@ -244,7 +246,8 @@ enum Commands {
         show_thinking: bool,
     },
 
-    /// Stage 5A: Run cross-episode batch (2-3 episodes) and Head/Middle/Tail slice overlap audit.
+    /// Legacy Stage 5 overlap-only audit command (hidden; now integrated into `proofread`).
+    #[command(hide = true)]
     AuditOverlap {
         #[arg(long)]
         project_dir: PathBuf,
@@ -258,7 +261,7 @@ enum Commands {
         api_key: Option<String>,
     },
 
-    /// Stage 5B: Run episode-by-episode surgical proofreading & Koreanization guardrails.
+    /// Stage 5: Run integrated proofreading (overlap & repetition check, Koreanization, and minimal-invasive revision).
     Proofread {
         #[arg(long)]
         project_dir: PathBuf,
@@ -268,6 +271,14 @@ enum Commands {
         all: bool,
         #[arg(long, default_value_t = 0.75)]
         min_retention: f64,
+        #[arg(long, value_enum, default_value = "both")]
+        audit_mode: AuditModeArg,
+        #[arg(long, default_value_t = 3)]
+        window: usize,
+        #[arg(long)]
+        no_llm_audit: bool,
+        #[arg(long)]
+        skip_overlap_audit: bool,
         #[arg(long)]
         api_key: Option<String>,
     },
@@ -609,7 +620,7 @@ async fn run() -> anyhow::Result<()> {
                 let auto_cfg = FullAutoConfig {
                     start_stage,
                     end_stage,
-                    include_overlap_audit: !skip_audit,
+                    include_overlap_audit: !skip_proofread && !skip_audit,
                     include_proofread: !skip_proofread,
                     export_txt: !skip_export,
                     ..Default::default()
@@ -663,7 +674,7 @@ async fn run() -> anyhow::Result<()> {
             let auto_cfg = FullAutoConfig {
                 start_stage,
                 end_stage,
-                include_overlap_audit: !skip_audit,
+                include_overlap_audit: !skip_proofread && !skip_audit,
                 include_proofread: !skip_proofread,
                 export_txt: !skip_export,
                 ..Default::default()
@@ -856,6 +867,10 @@ async fn run() -> anyhow::Result<()> {
             chapter,
             all,
             min_retention,
+            audit_mode,
+            window,
+            no_llm_audit,
+            skip_overlap_audit,
             api_key,
         } => {
             let (db, storage, project, prompts, events) = load_project(&project_dir).await?;
@@ -873,8 +888,17 @@ async fn run() -> anyhow::Result<()> {
                 prompts: &prompts,
                 events: &events,
             };
+            let overlap_options = OverlapAuditOptions {
+                run_batch_window: matches!(audit_mode, AuditModeArg::Batch | AuditModeArg::Both),
+                run_slice_compare: matches!(audit_mode, AuditModeArg::Slice | AuditModeArg::Both),
+                window_size: window.clamp(2, 3),
+                use_llm_semantic: !no_llm_audit,
+                ..Default::default()
+            };
             let cfg = ProofreadConfig {
-                min_retention_ratio: min_retention,
+                min_retention_ratio: min_retention.clamp(0.4, 0.95),
+                run_overlap_audit: !skip_overlap_audit,
+                overlap_options,
                 ..Default::default()
             };
             let cancel = install_ctrl_c_cancel();
@@ -882,18 +906,28 @@ async fn run() -> anyhow::Result<()> {
                 let s =
                     proofread_chapter_cancellable(&ctx, project.id, ch_num, &cfg, cancel).await?;
                 println!(
-                    "Chapter {} proofread: applied={}, rejected={}, retention={:.2}, foreign_left={}\nSaved: {}",
+                    "Chapter {} proofread: applied={}, rejected={}, retention={:.2}, foreign_left={}, overlap_findings={}, intra_hints={}\nSaved: {}",
                     s.chapter_number,
                     s.applied_count,
                     s.rejected_count,
                     s.overall_retention_ratio,
                     s.remaining_foreign_hits,
+                    s.overlap_findings_count,
+                    s.intra_repetition_hints,
                     s.revised_path.display()
                 );
             } else if all {
-                let list =
-                    proofread_all_chapters_cancellable(&ctx, project.id, &cfg, cancel).await?;
-                println!("Proofread {} chapters", list.len());
+                let summary =
+                    proofread_all_chapters_with_audit_cancellable(&ctx, project.id, &cfg, cancel)
+                        .await?;
+                let overlap_findings = summary
+                    .overlap_summary
+                    .as_ref()
+                    .map_or(0, |o| o.total_findings);
+                println!(
+                    "Proofread {} chapters (overlap_findings={overlap_findings})",
+                    summary.chapters.len()
+                );
             } else {
                 bail!("Specify either --chapter N or --all.");
             }

@@ -1,4 +1,4 @@
-//! Stage 5A: Hybrid deterministic + semantic overlap/duplication audit.
+//! Stage 5 (Pre-Proofread Audit): Hybrid deterministic + semantic overlap/duplication audit.
 //!
 //! Supports both:
 //! 1. Sliding 2~3 episode batch comparison (`BATCH_WINDOW`)
@@ -25,7 +25,7 @@ use crate::pipeline::{
     scan_meta_artifacts, tail_chars, PipelineContext,
 };
 
-/// Options controlling Stage 5A overlap auditing.
+/// Options controlling Stage 5 integrated overlap auditing.
 #[derive(Debug, Clone)]
 pub struct OverlapAuditOptions {
     pub run_batch_window: bool,
@@ -52,7 +52,7 @@ impl Default for OverlapAuditOptions {
     }
 }
 
-/// Summary returned after completing Stage 5A auditing.
+/// Summary returned after completing Stage 5 overlap auditing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlapAuditSummary {
     pub reports_created: usize,
@@ -60,6 +60,7 @@ pub struct OverlapAuditSummary {
     pub foreign_script_hits: usize,
     pub meta_artifact_hits: usize,
     pub report_path: PathBuf,
+    pub findings: Vec<OverlapFinding>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -70,7 +71,7 @@ struct LlmOverlapAuditResponse {
     findings: Vec<OverlapFinding>,
 }
 
-/// Runs Stage 5A cross-episode overlap and pre-proofread defect auditing across drafted episodes.
+/// Runs Stage 5 cross-episode overlap and pre-proofread defect auditing across drafted episodes.
 pub async fn audit_project_overlaps(
     ctx: &PipelineContext<'_>,
     project_id: i64,
@@ -83,6 +84,28 @@ pub async fn audit_project_overlaps(
 pub async fn audit_project_overlaps_cancellable(
     ctx: &PipelineContext<'_>,
     project_id: i64,
+    opts: &OverlapAuditOptions,
+    cancel: CancellationToken,
+) -> CoreResult<OverlapAuditSummary> {
+    audit_overlaps_inner(ctx, project_id, None, opts, cancel).await
+}
+
+/// Runs Stage 5 overlap/repetition pre-proofread auditing scoped to a single target episode
+/// (comparing it against neighboring chapters and its own Head/Middle/Tail slices).
+pub async fn audit_chapter_overlaps_cancellable(
+    ctx: &PipelineContext<'_>,
+    project_id: i64,
+    chapter_number: i64,
+    opts: &OverlapAuditOptions,
+    cancel: CancellationToken,
+) -> CoreResult<OverlapAuditSummary> {
+    audit_overlaps_inner(ctx, project_id, Some(chapter_number), opts, cancel).await
+}
+
+async fn audit_overlaps_inner(
+    ctx: &PipelineContext<'_>,
+    project_id: i64,
+    target_chapter: Option<i64>,
     opts: &OverlapAuditOptions,
     cancel: CancellationToken,
 ) -> CoreResult<OverlapAuditSummary> {
@@ -101,37 +124,58 @@ pub async fn audit_project_overlaps_cancellable(
             "no drafted chapters available for overlap auditing".to_string(),
         ));
     }
+    if let Some(target_ch) = target_chapter {
+        if !chapters.iter().any(|c| c.chapter_number == target_ch) {
+            return Err(CoreError::InvalidState(format!(
+                "chapter {target_ch} has empty draft_content"
+            )));
+        }
+    }
 
     ctx.db
-        .update_project_stage(project_id, ProjectStage::OverlapAudit)
+        .update_project_stage(project_id, ProjectStage::Proofread)
         .await?;
+    let start_msg = match target_chapter {
+        Some(ch) => format!("{ch}편 5단계 퇴고 사전 검증: 중복·반복·외국어 검사 시작"),
+        None => format!(
+            "5단계 퇴고 사전 검증: {}개 회차 중복·반복·외국어 검사 시작",
+            chapters.len()
+        ),
+    };
     ctx.events.emit(PipelineEvent::StageStarted {
         project_id,
         stage: "overlap_audit".to_string(),
-        message: format!("{}개 회차 중복·반복 교차 검증 시작", chapters.len()),
+        message: start_msg,
     });
 
     let mut report_text = String::new();
     let _ = writeln!(
         &mut report_text,
-        "=== Narratide 중복 및 결함 감사 리포트 ==="
+        "=== Narratide 5단계 퇴고 사전 검증 리포트 (중복·반복·외국어) ==="
     );
     let _ = writeln!(
         &mut report_text,
-        "작품: {} ({}편 검사)\n",
+        "작품: {} ({}편 기준{})\n",
         project.title,
-        chapters.len()
+        chapters.len(),
+        target_chapter
+            .map(|ch| format!(", {ch}편 중심 검사"))
+            .unwrap_or_default()
     );
 
     let mut reports_created = 0_usize;
     let mut total_findings = 0_usize;
+    let mut all_findings: Vec<OverlapFinding> = Vec::new();
     let mut dirty_chapters = std::collections::HashSet::<i64>::new();
 
     // 1. Deterministic foreign-script and meta-artifact pre-scan across each chapter.
     let mut foreign_script_hits = 0_usize;
     let mut meta_artifact_hits = 0_usize;
     let _ = writeln!(&mut report_text, "[1] 회차별 외국어·메타 기호 사전 스캔");
-    for ch in &chapters {
+    for ch in chapters
+        .iter()
+        .filter(|c| target_chapter.is_none_or(|t| c.chapter_number == t))
+    {
         let f_hits = scan_foreign_scripts(&ch.draft_content, &[]);
         let m_hits = scan_meta_artifacts(&ch.draft_content);
         foreign_script_hits += f_hits.len();
@@ -160,6 +204,11 @@ pub async fn audit_project_overlaps_cancellable(
         );
 
         for group in chapters.windows(win) {
+            if let Some(target_ch) = target_chapter {
+                if !group.iter().any(|c| c.chapter_number == target_ch) {
+                    continue;
+                }
+            }
             if cancel.is_cancelled() {
                 return Err(CoreError::Cancelled(
                     "overlap audit cancelled during batch window".to_string(),
@@ -249,6 +298,7 @@ pub async fn audit_project_overlaps_cancellable(
                     f.source_chapter, f.target_chapter, f.similarity, f.reason
                 );
             }
+            all_findings.extend(findings);
         }
         report_text.push('\n');
     }
@@ -288,10 +338,16 @@ pub async fn audit_project_overlaps_cancellable(
             })
             .collect();
 
-        let (mut findings, max_sim) = compare_episode_slices(&slices, opts.jaccard_threshold);
+        let (mut findings, max_sim) =
+            compare_episode_slices_for(&slices, target_chapter, opts.jaccard_threshold);
 
         if opts.use_llm_semantic {
             for batch in slices.chunks(4) {
+                if let Some(target_ch) = target_chapter {
+                    if !batch.iter().any(|s| s.chapter_number == target_ch) {
+                        continue;
+                    }
+                }
                 if cancel.is_cancelled() {
                     return Err(CoreError::Cancelled(
                         "overlap audit cancelled during slice comparison".to_string(),
@@ -333,11 +389,14 @@ pub async fn audit_project_overlaps_cancellable(
             }
         }
 
-        let range_all = format!(
-            "{}-{}",
-            chapters.first().unwrap().chapter_number,
-            chapters.last().unwrap().chapter_number
-        );
+        let range_all = match target_chapter {
+            Some(ch) => format!("{ch}-{ch}"),
+            None => format!(
+                "{}-{}",
+                chapters.first().unwrap().chapter_number,
+                chapters.last().unwrap().chapter_number
+            ),
+        };
         let status = if findings.is_empty() {
             OverlapStatus::Passed
         } else {
@@ -381,10 +440,17 @@ pub async fn audit_project_overlaps_cancellable(
                 f.source_chapter, f.target_chapter, f.similarity, f.reason
             );
         }
+        all_findings.extend(findings);
     }
 
     for ch in &chapters {
-        if !dirty_chapters.contains(&ch.chapter_number) {
+        if target_chapter.is_none_or(|t| ch.chapter_number == t)
+            && !dirty_chapters.contains(&ch.chapter_number)
+            && matches!(
+                ch.status,
+                ChapterStatus::DraftReview | ChapterStatus::Drafting
+            )
+        {
             ctx.db
                 .update_chapter_status(ch.id, ChapterStatus::OverlapChecked)
                 .await?;
@@ -403,6 +469,7 @@ pub async fn audit_project_overlaps_cancellable(
         foreign_script_hits,
         meta_artifact_hits,
         report_path,
+        findings: all_findings,
     })
 }
 
@@ -455,36 +522,45 @@ fn compare_batch_paragraphs(group: &[Chapter], threshold: f64) -> (Vec<OverlapFi
     (findings, max_sim)
 }
 
-fn compare_episode_slices(slices: &[EpisodeSlices], threshold: f64) -> (Vec<OverlapFinding>, f64) {
+fn compare_episode_slices_for(
+    slices: &[EpisodeSlices],
+    target_chapter: Option<i64>,
+    threshold: f64,
+) -> (Vec<OverlapFinding>, f64) {
     let mut findings = Vec::new();
     let mut max_sim = 0.0_f64;
 
     for (idx, s) in slices.iter().enumerate() {
         // 1) Disjoint intra-episode slice comparison (Head vs Middle vs Tail)
-        let intra_pairs = [
-            ("앞부분-중간", &s.intra_head, &s.intra_middle),
-            ("중간-마지막", &s.intra_middle, &s.intra_tail),
-            ("앞부분-마지막", &s.intra_head, &s.intra_tail),
-        ];
-        for (label, a, b) in intra_pairs {
-            if a.is_empty() || b.is_empty() {
-                continue;
-            }
-            let sim = compute_ngram_jaccard(a, b, 5);
-            max_sim = max_sim.max(sim);
-            if sim >= threshold {
-                findings.push(OverlapFinding {
-                    source_chapter: s.chapter_number,
-                    target_chapter: s.chapter_number,
-                    excerpt: head_chars(a, 80),
-                    reason: format!("동일 회차 내 {label} 슬라이스 중복 (유사도 {sim:.2})"),
-                    similarity: sim,
-                });
+        if target_chapter.is_none_or(|t| s.chapter_number == t) {
+            let intra_pairs = [
+                ("앞부분-중간", &s.intra_head, &s.intra_middle),
+                ("중간-마지막", &s.intra_middle, &s.intra_tail),
+                ("앞부분-마지막", &s.intra_head, &s.intra_tail),
+            ];
+            for (label, a, b) in intra_pairs {
+                if a.is_empty() || b.is_empty() {
+                    continue;
+                }
+                let sim = compute_ngram_jaccard(a, b, 5);
+                max_sim = max_sim.max(sim);
+                if sim >= threshold {
+                    findings.push(OverlapFinding {
+                        source_chapter: s.chapter_number,
+                        target_chapter: s.chapter_number,
+                        excerpt: head_chars(a, 80),
+                        reason: format!("동일 회차 내 {label} 슬라이스 중복 (유사도 {sim:.2})"),
+                        similarity: sim,
+                    });
+                }
             }
         }
 
         // 2) Cross-episode slice comparison
         for other in slices.iter().skip(idx + 1) {
+            if target_chapter.is_some_and(|t| s.chapter_number != t && other.chapter_number != t) {
+                continue;
+            }
             let pairs = [
                 ("앞부분", &s.head, &other.head),
                 ("중간", &s.middle, &other.middle),

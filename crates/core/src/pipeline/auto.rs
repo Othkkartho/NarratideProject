@@ -8,8 +8,8 @@ use crate::error::{CoreError, CoreResult};
 use crate::events::PipelineEvent;
 use crate::export::{export_project, ExportFormat};
 use crate::pipeline::drafting::draft_all_remaining;
-use crate::pipeline::overlap::{audit_project_overlaps_cancellable, OverlapAuditOptions};
-use crate::pipeline::proofread::{proofread_all_chapters_cancellable, ProofreadConfig};
+use crate::pipeline::overlap::OverlapAuditOptions;
+use crate::pipeline::proofread::{proofread_all_chapters_with_audit_cancellable, ProofreadConfig};
 use crate::pipeline::synopsis::{generate_synopsis, sync_synopsis_from_file};
 use crate::pipeline::treatment::generate_treatments_cancellable;
 use crate::pipeline::PipelineContext;
@@ -21,9 +21,9 @@ pub struct FullAutoConfig {
     pub start_stage: u8,
     /// Last pipeline stage to run (`1..=6`, default `6`).
     pub end_stage: u8,
-    /// Whether Stage 5A (cross-episode overlap audit) is executed when Stage 5 is in range.
+    /// Whether the integrated overlap/repetition check runs during Stage 5 proofreading.
     pub include_overlap_audit: bool,
-    /// Whether Stage 5B (surgical proofreading) is executed when Stage 5 is in range.
+    /// Whether Stage 5 (integrated proofreading & minimal-invasive revision) executes when in range.
     pub include_proofread: bool,
     pub overlap_options: OverlapAuditOptions,
     pub proofread_config: ProofreadConfig,
@@ -172,46 +172,24 @@ pub async fn run_full_auto_pipeline(
         ));
     }
 
-    // Stage 5A: Cross-episode overlap & foreign-script audit.
-    let overlap_findings = if in_range(5) && cfg.include_overlap_audit {
-        let overlap_summary = audit_project_overlaps_cancellable(
+    // Stage 5: Integrated proofreading (overlap & repetition check, Koreanization, surgical revision).
+    let (overlap_findings, chapters_proofread) = if in_range(5) && cfg.include_proofread {
+        let mut proof_cfg = cfg.proofread_config.clone();
+        proof_cfg.run_overlap_audit =
+            cfg.include_overlap_audit && cfg.proofread_config.run_overlap_audit;
+        proof_cfg.overlap_options = cfg.overlap_options.clone();
+        let batch = proofread_all_chapters_with_audit_cancellable(
             ctx,
             project_id,
-            &cfg.overlap_options,
+            &proof_cfg,
             cancel.clone(),
         )
         .await?;
-        overlap_summary.total_findings
-    } else {
-        skipped_stages.push("overlap_audit".to_string());
-        ctx.events.emit(PipelineEvent::StageSkipped {
-            project_id,
-            stage: "overlap_audit".to_string(),
-            reason: if in_range(5) {
-                "disabled_by_user".to_string()
-            } else {
-                "stage_range_excluded".to_string()
-            },
-        });
-        0
-    };
-
-    if cancel.is_cancelled() {
-        return Err(CoreError::Cancelled(
-            "full-auto pipeline cancelled after overlap audit".to_string(),
-        ));
-    }
-
-    // Stage 5B: Surgical paragraph-level proofreading.
-    let chapters_proofread = if in_range(5) && cfg.include_proofread {
-        let proof_summaries = proofread_all_chapters_cancellable(
-            ctx,
-            project_id,
-            &cfg.proofread_config,
-            cancel.clone(),
-        )
-        .await?;
-        proof_summaries.len()
+        let findings = batch
+            .overlap_summary
+            .as_ref()
+            .map_or(0, |s| s.total_findings);
+        (findings, batch.chapters.len())
     } else {
         skipped_stages.push("proofread".to_string());
         ctx.events.emit(PipelineEvent::StageSkipped {
@@ -223,7 +201,7 @@ pub async fn run_full_auto_pipeline(
                 "stage_range_excluded".to_string()
             },
         });
-        0
+        (0, 0)
     };
 
     if cancel.is_cancelled() {

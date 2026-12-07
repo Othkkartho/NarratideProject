@@ -14,7 +14,7 @@
         <div class="brand-mark">N</div>
         <div>
           <div class="brand-title">Narratide</div>
-          <div class="brand-sub" data-i18n="brand_sub">Local LLM Studio v0.4.2</div>
+          <div class="brand-sub" data-i18n="brand_sub">Local LLM Studio v0.5.0</div>
         </div>
       </div>
 
@@ -36,7 +36,7 @@
         <button class="nav-btn" data-tab="synopsis" data-i18n="nav_synopsis">2. Synopsis</button>
         <button class="nav-btn" data-tab="treatment" data-i18n="nav_treatment">3. Arc Treatment · Beats</button>
         <button class="nav-btn" data-tab="drafting" data-i18n="nav_drafting">4. Live Drafting Studio</button>
-        <button class="nav-btn" data-tab="review" data-i18n="nav_review">5. Overlap Audit · Proofread</button>
+        <button class="nav-btn" data-tab="review" data-i18n="nav_review">5. Proofread &amp; Revise</button>
         <button class="nav-btn" data-tab="export" data-i18n="nav_export">6. Final Export</button>
         <div class="nav-divider"></div>
         <button class="nav-btn" data-tab="profiles" data-i18n="nav_profiles">Model Profiles</button>
@@ -79,7 +79,7 @@
           <div class="step-chip pending" data-step="synopsis" data-i18n="step_synopsis">2. Synopsis</div>
           <div class="step-chip pending" data-step="treatment" data-i18n="step_treatment">3. Treatments</div>
           <div class="step-chip pending" data-step="drafting" data-i18n="step_drafting">4. Drafting</div>
-          <div class="step-chip pending" data-step="review" data-i18n="step_review">5. Audit · Proofread</div>
+          <div class="step-chip pending" data-step="review" data-i18n="step_review">5. Proofread</div>
           <div class="step-chip pending" data-step="export" data-i18n="step_export">6. Export</div>
         </div>
         <div id="full-auto-headline" class="muted" data-i18n="auto_waiting_headline">Waiting to start...</div>
@@ -200,7 +200,7 @@
                     <option value="2" selected data-i18n="stage_opt_2">Stage 2: Synopsis</option>
                     <option value="3" data-i18n="stage_opt_3">Stage 3: Treatments</option>
                     <option value="4" data-i18n="stage_opt_4">Stage 4: Drafting</option>
-                    <option value="5" data-i18n="stage_opt_5">Stage 5: Audit · Proofread</option>
+                    <option value="5" data-i18n="stage_opt_5">Stage 5: Proofread</option>
                     <option value="6" data-i18n="stage_opt_6">Stage 6: Export</option>
                   </select>
                 </div>
@@ -211,14 +211,13 @@
                     <option value="2" data-i18n="stage_opt_2">Stage 2: Synopsis</option>
                     <option value="3" data-i18n="stage_opt_3">Stage 3: Treatments</option>
                     <option value="4" data-i18n="stage_opt_4">Stage 4: Drafting</option>
-                    <option value="5" data-i18n="stage_opt_5">Stage 5: Audit · Proofread</option>
+                    <option value="5" data-i18n="stage_opt_5">Stage 5: Proofread</option>
                     <option value="6" selected data-i18n="stage_opt_6">Stage 6: Export</option>
                   </select>
                 </div>
               </div>
               <div class="auto-options-toggles">
-                <label class="checkbox-inline"><input id="resume-auto-audit" type="checkbox" checked /> <span data-i18n="chk_auto_audit">Include 5A Overlap Audit</span></label>
-                <label class="checkbox-inline"><input id="resume-auto-proofread" type="checkbox" checked /> <span data-i18n="chk_auto_proofread">Include 5B Proofread</span></label>
+                <label class="checkbox-inline"><input id="resume-auto-proofread" type="checkbox" checked /> <span data-i18n="chk_auto_proofread">Include Stage 5 Proofread</span></label>
                 <label class="checkbox-inline"><input id="resume-auto-export" type="checkbox" checked /> <span data-i18n="chk_auto_export">Include 6 Export</span></label>
               </div>
             </div>
@@ -282,34 +281,36 @@
         </div>
       </section>
 
-      <!-- Tab 5: Overlap Audit & Surgical Proofread -->
+      <!-- Tab 5: Unified Stage 5 Proofread & Revision -->
       <section id="tab-review" class="tab-panel">
-        <div class="grid-2">
+        <div class="card">
+          <h2 data-i18n="proof_title">Stage 5: Integrated Proofread &amp; Revision</h2>
+          <p class="muted" style="margin-top: 2px;" data-i18n="proof_desc">Runs cross-episode duplication checks, repetition verification, foreign-script Koreanization, and minimal-invasive style/typo revision in one unified stage.</p>
+          <div class="toolbar">
+            <select id="proof-chapter-select"></select>
+            <label data-i18n="label_min_retention">Min Retention</label>
+            <input id="proof-retention-input" type="number" step="0.05" min="0.50" max="0.95" value="0.75" style="width:76px" />
+            <select id="audit-mode-select">
+              <option value="both" selected data-i18n="opt_audit_both">Window (2-3 eps) + Head/Mid/Tail Slices</option>
+              <option value="batch" data-i18n="opt_audit_batch">Window (2-3 eps) Only</option>
+              <option value="slice" data-i18n="opt_audit_slice">Head/Mid/Tail Slices Only</option>
+            </select>
+            <label data-i18n="label_window">Window</label>
+            <input id="audit-window-input" type="number" min="2" max="3" value="3" style="width:64px" />
+            <label class="checkbox-inline"><input id="chk-audit-llm" type="checkbox" checked /> <span data-i18n="chk_audit_llm">LLM Semantic Check</span></label>
+            <button id="btn-run-proofread-one" class="btn-primary btn-sm" data-action-btn data-i18n="btn_proof_one">Proofread Selected</button>
+            <button id="btn-run-proofread-all" class="btn-secondary btn-sm" data-action-btn data-i18n="btn_proof_all">Proofread All</button>
+          </div>
+        </div>
+
+        <div class="grid-2" style="margin-top: 14px;">
           <div class="card">
-            <h3 data-i18n="audit_title">Stage 5A: Cross-Episode Overlap &amp; Repetition Audit</h3>
-            <div class="toolbar">
-              <select id="audit-mode-select">
-                <option value="both" selected data-i18n="opt_audit_both">Window (2-3 eps) + Head/Mid/Tail Slices</option>
-                <option value="batch" data-i18n="opt_audit_batch">Window (2-3 eps) Only</option>
-                <option value="slice" data-i18n="opt_audit_slice">Head/Mid/Tail Slices Only</option>
-              </select>
-              <label data-i18n="label_window">Window</label>
-              <input id="audit-window-input" type="number" min="2" max="3" value="3" style="width:64px" />
-              <label class="checkbox-inline"><input id="chk-audit-llm" type="checkbox" checked /> <span data-i18n="chk_audit_llm">LLM Semantic Check</span></label>
-              <button id="btn-run-overlap" class="btn-primary btn-sm" data-action-btn data-i18n="btn_run_overlap">Run Overlap Audit</button>
-            </div>
-            <pre id="overlap-report-view" class="report-pre" data-i18n="overlap_placeholder">Overlap audit report will appear here.</pre>
+            <h3 data-i18n="audit_report_title">Duplication · Repetition · Foreign-Script Report</h3>
+            <pre id="overlap-report-view" class="report-pre" data-i18n="overlap_placeholder">Duplication, repetition, and foreign-script inspection report will appear here.</pre>
           </div>
 
           <div class="card">
-            <h3 data-i18n="proof_title">Stage 5B: Episode-by-Episode Surgical Proofread</h3>
-            <div class="toolbar">
-              <select id="proof-chapter-select"></select>
-              <label data-i18n="label_min_retention">Min Retention</label>
-              <input id="proof-retention-input" type="number" step="0.05" min="0.50" max="0.95" value="0.75" style="width:76px" />
-              <button id="btn-run-proofread-one" class="btn-primary btn-sm" data-action-btn data-i18n="btn_proof_one">Proofread Selected</button>
-              <button id="btn-run-proofread-all" class="btn-secondary btn-sm" data-action-btn data-i18n="btn_proof_all">Proofread All</button>
-            </div>
+            <h3 data-i18n="patch_list_title">Revision Patches (Koreanization · Repetition · Style)</h3>
             <div id="patch-list-view" class="list-box"></div>
           </div>
         </div>
@@ -499,7 +500,7 @@
                       <td><input id="stage-4-top-p" type="number" min="0.05" max="1.0" step="0.05" value="0.92" /></td>
                     </tr>
                     <tr>
-                      <td data-i18n="stage_row_5">5. Audit · Proofread</td>
+                      <td data-i18n="stage_row_5">5. Proofread</td>
                       <td><input id="stage-5-think" type="checkbox" /></td>
                       <td><input id="stage-5-ratio" type="number" min="0" max="0.90" step="0.05" value="0.30" /></td>
                       <td><input id="stage-5-max-tokens" type="number" min="128" max="32768" step="64" value="2048" /></td>
@@ -633,7 +634,7 @@
               <div class="grid-2">
                 <div>
                   <label data-i18n="label_current_version">Current Version</label>
-                  <input id="setting-current-version" type="text" value="v0.4.2" readonly />
+                  <input id="setting-current-version" type="text" value="v0.5.0" readonly />
                 </div>
                 <div>
                   <label data-i18n="label_github_repo">GitHub Repository (owner/repo)</label>
@@ -682,7 +683,7 @@
               <option value="2" data-i18n="stage_opt_2">Stage 2: Synopsis</option>
               <option value="3" data-i18n="stage_opt_3">Stage 3: Treatments</option>
               <option value="4" data-i18n="stage_opt_4">Stage 4: Drafting</option>
-              <option value="5" data-i18n="stage_opt_5">Stage 5: Audit · Proofread</option>
+              <option value="5" data-i18n="stage_opt_5">Stage 5: Proofread</option>
               <option value="6" data-i18n="stage_opt_6">Stage 6: Export</option>
             </select>
           </div>
@@ -693,14 +694,13 @@
               <option value="2" data-i18n="stage_opt_2">Stage 2: Synopsis</option>
               <option value="3" data-i18n="stage_opt_3">Stage 3: Treatments</option>
               <option value="4" data-i18n="stage_opt_4">Stage 4: Drafting</option>
-              <option value="5" data-i18n="stage_opt_5">Stage 5: Audit · Proofread</option>
+              <option value="5" data-i18n="stage_opt_5">Stage 5: Proofread</option>
               <option value="6" selected data-i18n="stage_opt_6">Stage 6: Export</option>
             </select>
           </div>
         </div>
         <div class="auto-options-toggles">
-          <label class="checkbox-inline"><input id="modal-auto-audit" type="checkbox" checked /> <span data-i18n="chk_auto_audit">Include 5A Overlap Audit</span></label>
-          <label class="checkbox-inline"><input id="modal-auto-proofread" type="checkbox" checked /> <span data-i18n="chk_auto_proofread">Include 5B Proofread</span></label>
+          <label class="checkbox-inline"><input id="modal-auto-proofread" type="checkbox" checked /> <span data-i18n="chk_auto_proofread">Include Stage 5 Proofread</span></label>
           <label class="checkbox-inline"><input id="modal-auto-export" type="checkbox" checked /> <span data-i18n="chk_auto_export">Include 6 Export</span></label>
         </div>
       </div>

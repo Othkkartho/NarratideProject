@@ -25,9 +25,9 @@ use narratide_core::logging::{default_log_dir, inspect_error_logs, log_error, Er
 use narratide_core::memory::budget::TokenEstimator;
 use narratide_core::pipeline::auto::{run_full_auto_pipeline, FullAutoConfig, FullAutoResult};
 use narratide_core::pipeline::drafting::{draft_all_remaining, draft_chapter};
-use narratide_core::pipeline::overlap::{audit_project_overlaps_cancellable, OverlapAuditOptions};
+use narratide_core::pipeline::overlap::OverlapAuditOptions;
 use narratide_core::pipeline::proofread::{
-    proofread_all_chapters_cancellable, proofread_chapter_cancellable, ProofreadConfig,
+    proofread_all_chapters_with_audit_cancellable, proofread_chapter_cancellable, ProofreadConfig,
 };
 use narratide_core::pipeline::synopsis::{
     create_project_workspace_with_glossary, generate_synopsis,
@@ -169,15 +169,17 @@ pub struct ProjectSnapshot {
     pub overlap_report_text: String,
 }
 
-/// Result returned after Stage 5A overlap auditing.
+/// Combined result returned after unified Stage 5 proofreading (including duplication/repetition checks).
 #[derive(Debug, Clone, Serialize)]
-pub struct OverlapAuditDto {
-    pub reports_created: usize,
-    pub total_findings: usize,
+pub struct ProofreadRunDto {
+    pub chapters_proofread: usize,
+    pub total_applied: usize,
+    pub total_rejected: usize,
+    pub remaining_foreign_hits: usize,
+    pub overlap_findings: usize,
     pub foreign_script_hits: usize,
     pub meta_artifact_hits: usize,
-    pub report_path: String,
-    pub report_text: String,
+    pub overlap_report_text: String,
 }
 
 /// Side-by-side draft vs revised data and patch log for a single episode.
@@ -695,11 +697,12 @@ pub async fn run_full_auto(
         events: &state.events,
     };
     let opts = options.unwrap_or_default();
+    let include_proofread = opts.include_proofread.unwrap_or(true);
     let cfg = FullAutoConfig {
         start_stage: opts.start_stage.unwrap_or(1),
         end_stage: opts.end_stage.unwrap_or(6),
-        include_overlap_audit: opts.include_overlap_audit.unwrap_or(true),
-        include_proofread: opts.include_proofread.unwrap_or(true),
+        include_overlap_audit: include_proofread && opts.include_overlap_audit.unwrap_or(true),
+        include_proofread,
         export_txt: opts.export_txt.unwrap_or(true),
         ..Default::default()
     };
@@ -713,60 +716,18 @@ pub fn cancel_active_task(state: tauri::State<'_, AppState>) -> bool {
     state.cancel_active()
 }
 
-#[tauri::command]
-pub async fn run_overlap_audit(
-    state: tauri::State<'_, AppState>,
-    project_dir: String,
-    mode: String,
-    window_size: usize,
-    use_llm: bool,
-    api_key: Option<String>,
-) -> Result<OverlapAuditDto, String> {
-    let (_guard, cancel) = state.begin_operation()?;
-    let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
-        .await
-        .map_err(|e| map_cmd_err("run_overlap_audit", e))?;
-    let provider =
-        make_provider_from_settings(project.llm_provider, &project.llm_base_url, api_key)?;
-    let ctx = PipelineContext {
-        db: &db,
-        storage: &storage,
-        provider: provider.as_ref(),
-        prompts: &prompts,
-        events: &state.events,
-    };
-
-    let opts = OverlapAuditOptions {
-        run_batch_window: mode == "batch" || mode == "both",
-        run_slice_compare: mode == "slice" || mode == "both",
-        window_size: window_size.clamp(2, 3),
-        use_llm_semantic: use_llm,
-        ..Default::default()
-    };
-
-    let summary = audit_project_overlaps_cancellable(&ctx, project.id, &opts, cancel)
-        .await
-        .map_err(|e| map_cmd_err("run_overlap_audit", e))?;
-    let report_text = fs::read_to_string(&summary.report_path).unwrap_or_default();
-
-    Ok(OverlapAuditDto {
-        reports_created: summary.reports_created,
-        total_findings: summary.total_findings,
-        foreign_script_hits: summary.foreign_script_hits,
-        meta_artifact_hits: summary.meta_artifact_hits,
-        report_path: summary.report_path.display().to_string(),
-        report_text,
-    })
-}
-
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn run_proofread(
     state: tauri::State<'_, AppState>,
     project_dir: String,
     chapter_number: Option<i64>,
     min_retention: f64,
+    audit_mode: Option<String>,
+    window_size: Option<usize>,
+    use_llm_audit: Option<bool>,
     api_key: Option<String>,
-) -> Result<usize, String> {
+) -> Result<ProofreadRunDto, String> {
     let (_guard, cancel) = state.begin_operation()?;
     let (db, storage, project, prompts) = load_project_bundle(Path::new(&project_dir))
         .await
@@ -780,22 +741,71 @@ pub async fn run_proofread(
         prompts: &prompts,
         events: &state.events,
     };
+
+    let mode = audit_mode.as_deref().unwrap_or("both");
+    let overlap_options = OverlapAuditOptions {
+        run_batch_window: mode == "batch" || mode == "both",
+        run_slice_compare: mode == "slice" || mode == "both",
+        window_size: window_size.unwrap_or(3).clamp(2, 3),
+        use_llm_semantic: use_llm_audit.unwrap_or(true),
+        ..Default::default()
+    };
     let cfg = ProofreadConfig {
         min_retention_ratio: min_retention.clamp(0.4, 0.95),
+        run_overlap_audit: true,
+        overlap_options,
         ..Default::default()
     };
 
-    if let Some(ch) = chapter_number {
-        proofread_chapter_cancellable(&ctx, project.id, ch, &cfg, cancel)
+    let dto = if let Some(ch) = chapter_number {
+        let s = proofread_chapter_cancellable(&ctx, project.id, ch, &cfg, cancel)
             .await
             .map_err(|e| map_cmd_err("run_proofread", e))?;
-        Ok(1)
+        let overlap_report_text = fs::read_to_string(
+            s.overlap_report_path
+                .unwrap_or_else(|| storage.root_dir().join("04_reviews/overlap_report.txt")),
+        )
+        .unwrap_or_default();
+        ProofreadRunDto {
+            chapters_proofread: 1,
+            total_applied: s.applied_count,
+            total_rejected: s.rejected_count,
+            remaining_foreign_hits: s.remaining_foreign_hits,
+            overlap_findings: s.overlap_findings_count,
+            foreign_script_hits: s.remaining_foreign_hits,
+            meta_artifact_hits: 0,
+            overlap_report_text,
+        }
     } else {
-        let list = proofread_all_chapters_cancellable(&ctx, project.id, &cfg, cancel)
+        let all = proofread_all_chapters_with_audit_cancellable(&ctx, project.id, &cfg, cancel)
             .await
             .map_err(|e| map_cmd_err("run_proofread", e))?;
-        Ok(list.len())
-    }
+        let overlap_report_text = fs::read_to_string(
+            all.overlap_summary
+                .as_ref()
+                .map(|o| o.report_path.clone())
+                .unwrap_or_else(|| storage.root_dir().join("04_reviews/overlap_report.txt")),
+        )
+        .unwrap_or_default();
+        ProofreadRunDto {
+            chapters_proofread: all.chapters.len(),
+            total_applied: all.chapters.iter().map(|c| c.applied_count).sum(),
+            total_rejected: all.chapters.iter().map(|c| c.rejected_count).sum(),
+            remaining_foreign_hits: all.chapters.iter().map(|c| c.remaining_foreign_hits).sum(),
+            overlap_findings: all.overlap_summary.as_ref().map_or(0, |o| o.total_findings),
+            foreign_script_hits: all
+                .overlap_summary
+                .as_ref()
+                .map_or(0, |o| o.foreign_script_hits),
+            meta_artifact_hits: all
+                .overlap_summary
+                .as_ref()
+                .map_or(0, |o| o.meta_artifact_hits),
+            overlap_report_text,
+        }
+    };
+
+    Ok(dto)
 }
 
 #[tauri::command]

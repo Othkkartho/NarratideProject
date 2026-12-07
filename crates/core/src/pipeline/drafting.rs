@@ -289,6 +289,7 @@ pub async fn draft_chapter(
         .await?;
 
         let mut anti_rep_hint: Option<String> = None;
+        let mut disable_thinking_on_retry = false;
         let mut accepted_prose = String::new();
         let mut accepted_finish_reason = String::from("stop");
 
@@ -300,8 +301,11 @@ pub async fn draft_chapter(
             let prompt = ctx.prompts.render("beat_draft.j2", prompt_val)?;
             let prompt_chars = TokenEstimator::count_chars(&prompt);
 
-            let sampling =
+            let mut sampling =
                 profile.sampling_for_stage4_prose(project.context_limit as u32, attempt > 1);
+            if disable_thinking_on_retry {
+                sampling.enable_thinking = false;
+            }
 
             let req = LlmRequest {
                 model: project.llm_model.clone(),
@@ -383,15 +387,42 @@ pub async fn draft_chapter(
                     retry_attempt: attempt,
                 });
                 if attempt < MAX_BEAT_ATTEMPTS {
-                    anti_rep_hint = Some(format!(
-                        "직전 생성에서 반복 루프({reason})가 감지되어 중단되었습니다. 같은 문장이나 구절을 되풀이하지 말고 새로운 사건 전개로 서술하세요."
-                    ));
+                    if reason.contains("reasoning") || out.prose.trim().is_empty() {
+                        disable_thinking_on_retry = true;
+                        anti_rep_hint = Some(format!(
+                            "직전 생성의 내부 추론 단계에서 중단({reason})되어 본문이 완성되지 않았습니다. 내부 사고 과정(<think>)을 생략하고 곧바로 이 시퀀스의 한국어 소설 본문만 자연스럽게 작성하세요."
+                        ));
+                    } else {
+                        anti_rep_hint = Some(format!(
+                            "직전 생성에서 반복 루프({reason})가 감지되어 중단되었습니다. 같은 문장이나 구절을 되풀이하지 말고 새로운 사건 전개로 서술하세요."
+                        ));
+                    }
                     continue;
                 }
             }
 
             let mut prose = out.prose.trim().to_string();
             let mut finish_reason = out.meta.finish_reason.clone();
+
+            if prose.is_empty() && attempt < MAX_BEAT_ATTEMPTS {
+                disable_thinking_on_retry = true;
+                let reason = format!(
+                    "empty prose returned (finish_reason={}, reasoning_chars={})",
+                    finish_reason,
+                    out.reasoning.chars().count()
+                );
+                ctx.events.emit(PipelineEvent::RepetitionWarning {
+                    chapter_number: ch_u32,
+                    beat_order: beat_u32,
+                    reason,
+                    retry_attempt: attempt,
+                });
+                anti_rep_hint = Some(
+                    "직전 생성에서 본문이 비어 있었습니다. 내부 사고 과정(<think>)을 생략하고 곧바로 이 시퀀스의 한국어 소설 본문만 작성하세요."
+                        .to_string(),
+                );
+                continue;
+            }
 
             // 1. Anti-truncation seamless continuation loop (up to 2 attempts).
             let mut trunc_retries = 0_u32;
@@ -423,14 +454,19 @@ pub async fn draft_chapter(
                     }),
                 )?;
 
+                let mut cont_sampling =
+                    profile.sampling_for_stage4_prose(project.context_limit as u32, false);
+                if disable_thinking_on_retry {
+                    cont_sampling.enable_thinking = false;
+                }
+
                 let cont_req = LlmRequest {
                     model: project.llm_model.clone(),
                     messages: vec![
                         ChatMessage::system(project.system_prompt.clone()),
                         ChatMessage::user(cont_prompt),
                     ],
-                    sampling: profile
-                        .sampling_for_stage4_prose(project.context_limit as u32, false),
+                    sampling: cont_sampling,
                     num_ctx: Some(project.context_limit as u32),
                     stop: Vec::new(),
                 };
@@ -490,14 +526,19 @@ pub async fn draft_chapter(
                     }),
                 )?;
 
+                let mut exp_sampling =
+                    profile.sampling_for_stage4_prose(project.context_limit as u32, false);
+                if disable_thinking_on_retry {
+                    exp_sampling.enable_thinking = false;
+                }
+
                 let exp_req = LlmRequest {
                     model: project.llm_model.clone(),
                     messages: vec![
                         ChatMessage::system(project.system_prompt.clone()),
                         ChatMessage::user(exp_prompt),
                     ],
-                    sampling: profile
-                        .sampling_for_stage4_prose(project.context_limit as u32, false),
+                    sampling: exp_sampling,
                     num_ctx: Some(project.context_limit as u32),
                     stop: Vec::new(),
                 };
@@ -1208,5 +1249,190 @@ mod tests {
             "냉혹하게 변하는 서희의 심리적 변화가 가져올 향후 행동 양식"
         );
         assert!(threads[0].title.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn draft_chapter_disables_thinking_and_recovers_after_reasoning_abort() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        use async_trait::async_trait;
+        use tokio::sync::mpsc;
+
+        use crate::config::ProjectConfig;
+        use crate::db::models::{NewChapter, NewChapterBeat};
+        use crate::db::Database;
+        use crate::events::EventBus;
+        use crate::llm::{LlmProvider, LlmResponseMeta, ModelInfo, ProviderHealth, StreamChunk};
+        use crate::pipeline::synopsis::create_project_workspace;
+        use crate::prompt::PromptEngine;
+        use crate::storage::ProjectStorage;
+
+        struct MockRecoveryLlm {
+            stream_calls: AtomicUsize,
+            thinking_flags: Mutex<Vec<bool>>,
+        }
+
+        #[async_trait]
+        impl LlmProvider for MockRecoveryLlm {
+            async fn generate_stream(
+                &self,
+                req: LlmRequest,
+                tx: mpsc::Sender<StreamChunk>,
+                cancel: CancellationToken,
+            ) -> CoreResult<LlmResponseMeta> {
+                let idx = self.stream_calls.fetch_add(1, Ordering::SeqCst);
+                self.thinking_flags
+                    .lock()
+                    .unwrap()
+                    .push(req.sampling.enable_thinking);
+
+                if idx == 0 {
+                    for _ in 0..100 {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        if tx
+                            .send(StreamChunk {
+                                delta: "반복되는 내부 추론 문장입니다. ".to_string(),
+                                is_reasoning: true,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    return Ok(LlmResponseMeta {
+                        model: "mock-thinking".to_string(),
+                        finish_reason: "stop".to_string(),
+                        usage: None,
+                        elapsed_ms: 5,
+                        reasoning_text: String::new(),
+                    });
+                }
+
+                let prose = concat!(
+                    "비행기에서 내린 지 두 시간도 채 지나지 않았지만 유나의 검은 정장은 여전히 흐트러짐 없이 단정했다. ",
+                    "공항 청사를 빠져나오자 습한 밤공기가 목덜미를 감쌌고, 젖은 아스팔트 위로 네온사인의 붉은 빛이 길게 번졌다. ",
+                    "유나는 코트 주머니에서 차가운 열쇠를 만지작거리며 대기 중이던 검은 세단의 뒷문을 열었다."
+                );
+                let _ = tx
+                    .send(StreamChunk {
+                        delta: prose.to_string(),
+                        is_reasoning: false,
+                    })
+                    .await;
+
+                Ok(LlmResponseMeta {
+                    model: "mock-thinking".to_string(),
+                    finish_reason: "stop".to_string(),
+                    usage: None,
+                    elapsed_ms: 12,
+                    reasoning_text: String::new(),
+                })
+            }
+
+            async fn generate_json_raw(
+                &self,
+                _req: LlmRequest,
+                _schema_name: &str,
+                _json_schema: serde_json::Value,
+            ) -> CoreResult<(String, LlmResponseMeta)> {
+                let payload = serde_json::json!({
+                    "summary_detailed": "유나가 공항에 도착해 대기 중이던 세단에 올라탔다.",
+                    "summary_brief": "유나가 도시에 도착했다.",
+                    "character_updates": [],
+                    "new_plot_threads": [],
+                    "resolved_plot_threads": []
+                })
+                .to_string();
+                Ok((
+                    payload,
+                    LlmResponseMeta {
+                        model: "mock-thinking".to_string(),
+                        finish_reason: "stop".to_string(),
+                        usage: None,
+                        elapsed_ms: 5,
+                        reasoning_text: String::new(),
+                    },
+                ))
+            }
+
+            async fn health_check(&self) -> CoreResult<ProviderHealth> {
+                unreachable!()
+            }
+
+            async fn list_models(&self) -> CoreResult<Vec<ModelInfo>> {
+                unreachable!()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = ProjectStorage::new(tmp.path());
+        let db = Database::connect_in_memory().await.unwrap();
+        let mut cfg =
+            ProjectConfig::default_gemma4_31b("stage4-recover-test", "Stage 4 복구 테스트");
+        let mut stages = cfg.model_profile.resolved_stage_configs();
+        stages.stage_4_drafting.enable_thinking = true;
+        cfg.model_profile.stage_configs = Some(stages);
+
+        let project = create_project_workspace(&db, &storage, &cfg, "도시의 밤", "한국어 소설")
+            .await
+            .unwrap();
+
+        let ch = db
+            .upsert_chapter(&NewChapter {
+                project_id: project.id,
+                chapter_number: 1,
+                title: "1화. 귀환".to_string(),
+                treatment_text: "유나가 공항에 도착해 이동한다.".to_string(),
+                treatment_hash: "hash-ep1-recover".to_string(),
+                key_dialogues_json: "[]".to_string(),
+                target_chars: 500,
+                status: ChapterStatus::Drafting,
+            })
+            .await
+            .unwrap();
+
+        db.replace_chapter_beats(
+            ch.id,
+            &[NewChapterBeat {
+                beat_order: 1,
+                instruction: "유나가 공항을 빠져나와 검은 세단에 오른다.".to_string(),
+                character_ids_json: "[]".to_string(),
+                target_chars: 200,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let provider = MockRecoveryLlm {
+            stream_calls: AtomicUsize::new(0),
+            thinking_flags: Mutex::new(Vec::new()),
+        };
+        let prompts = PromptEngine::new();
+        let events = EventBus::new(16);
+        let ctx = PipelineContext {
+            db: &db,
+            storage: &storage,
+            provider: &provider,
+            prompts: &prompts,
+            events: &events,
+        };
+
+        let chapter = draft_chapter(&ctx, project.id, 1, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(chapter.status, ChapterStatus::DraftReview);
+        let flags = provider.thinking_flags.lock().unwrap().clone();
+        assert_eq!(flags, vec![true, false]);
+
+        let beats = db.list_chapter_beats(chapter.id).await.unwrap();
+        assert_eq!(beats.len(), 1);
+        assert_eq!(beats[0].status, BeatStatus::Completed);
+        assert!(beats[0].generated_content.contains("유나의 검은 정장"));
     }
 }
