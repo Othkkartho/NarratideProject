@@ -1823,9 +1823,13 @@ listen("pipeline-event", (event) => {
       appendAutoLog(`#${ev.chapter_number} 5B (${ev.applied_count}, ${ev.retention_ratio.toFixed(2)})`);
     }
   } else if (ev.type === "repetition_warning") {
-    showToast(`#${ev.chapter_number}-${ev.beat_order} retry ${ev.retry_attempt}: ${ev.reason}`, true);
+    const targetLabel =
+      ev.chapter_number === 0
+        ? tr("nav_synopsis")
+        : `#${ev.chapter_number}-${ev.beat_order}`;
+    showToast(`${targetLabel} retry ${ev.retry_attempt}: ${ev.reason}`, true);
     if (state.fullAutoActive) {
-      appendAutoLog(`Repetition (#${ev.chapter_number}-${ev.beat_order}): ${ev.reason}`);
+      appendAutoLog(`Repetition (${targetLabel}): ${ev.reason}`);
     }
   } else if (ev.type === "continuation_triggered") {
     showToast(`#${ev.chapter_number}-${ev.beat_order}: ${ev.reason}`);

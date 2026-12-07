@@ -410,66 +410,109 @@ pub async fn generate_synopsis(
         }),
     )?;
 
-    let req = LlmRequest {
-        model: project.llm_model.clone(),
-        messages: vec![
-            ChatMessage::system(project.system_prompt.clone()),
-            ChatMessage::user(prompt),
-        ],
-        sampling: profile.sampling_for_stage2(project.context_limit as u32),
-        num_ctx: Some(project.context_limit as u32),
-        stop: Vec::new(),
-    };
+    let mut sampling = profile.sampling_for_stage2(project.context_limit as u32);
+    const MAX_SYNOPSIS_ATTEMPTS: u32 = 2;
+    let mut active_prompt = prompt.clone();
+    let mut best_fallback: Option<String> = None;
+    let mut clean_synopsis = String::new();
 
-    let events = ctx.events;
-    let out = stream_with_watchdog(
-        ctx.provider,
-        req,
-        WatchdogConfig::default(),
-        cancel,
-        |chunk| {
-            events.emit(PipelineEvent::StreamToken {
-                chapter_number: None,
-                beat_order: None,
-                delta: chunk.delta.clone(),
-                is_reasoning: chunk.is_reasoning,
+    for attempt in 1..=MAX_SYNOPSIS_ATTEMPTS {
+        let req = LlmRequest {
+            model: project.llm_model.clone(),
+            messages: vec![
+                ChatMessage::system(project.system_prompt.clone()),
+                ChatMessage::user(active_prompt.clone()),
+            ],
+            sampling: sampling.clone(),
+            num_ctx: Some(project.context_limit as u32),
+            stop: Vec::new(),
+        };
+
+        let events = ctx.events;
+        let out = stream_with_watchdog(
+            ctx.provider,
+            req,
+            WatchdogConfig::default(),
+            cancel.clone(),
+            |chunk| {
+                events.emit(PipelineEvent::StreamToken {
+                    chapter_number: None,
+                    beat_order: None,
+                    delta: chunk.delta.clone(),
+                    is_reasoning: chunk.is_reasoning,
+                });
+            },
+        )
+        .await?;
+
+        let _ = ctx
+            .db
+            .record_generation_run(&NewGenerationRun {
+                project_id: project.id,
+                chapter_id: None,
+                beat_id: None,
+                stage: "synopsis".to_string(),
+                model_name: out.meta.model.clone(),
+                prompt_tokens: out.meta.usage.map_or(0, |u| i64::from(u.prompt_tokens)),
+                completion_tokens: out.meta.usage.map_or(0, |u| i64::from(u.completion_tokens)),
+                elapsed_ms: out.meta.elapsed_ms as i64,
+                finish_reason: out.meta.finish_reason.clone(),
+                aborted_repetition: out.repetition_aborted,
+                error_message: out.abort_reason.clone().unwrap_or_default(),
+            })
+            .await;
+
+        let candidate = strip_markdown_formatting(&out.prose);
+        if !candidate.trim().is_empty() {
+            best_fallback = Some(candidate.clone());
+        }
+
+        if out.repetition_aborted {
+            ctx.events.emit(PipelineEvent::RepetitionWarning {
+                chapter_number: 0,
+                beat_order: 0,
+                reason: out
+                    .abort_reason
+                    .clone()
+                    .unwrap_or_else(|| "streaming repetition watchdog triggered".to_string()),
+                retry_attempt: attempt,
             });
-        },
-    )
-    .await?;
+        }
 
-    let _ = ctx
-        .db
-        .record_generation_run(&NewGenerationRun {
-            project_id: project.id,
-            chapter_id: None,
-            beat_id: None,
-            stage: "synopsis".to_string(),
-            model_name: out.meta.model.clone(),
-            prompt_tokens: out.meta.usage.map_or(0, |u| i64::from(u.prompt_tokens)),
-            completion_tokens: out.meta.usage.map_or(0, |u| i64::from(u.completion_tokens)),
-            elapsed_ms: out.meta.elapsed_ms as i64,
-            finish_reason: out.meta.finish_reason.clone(),
-            aborted_repetition: out.repetition_aborted,
-            error_message: out.abort_reason.clone().unwrap_or_default(),
-        })
-        .await;
+        if !out.repetition_aborted && !candidate.trim().is_empty() {
+            clean_synopsis = candidate;
+            break;
+        }
+
+        if attempt < MAX_SYNOPSIS_ATTEMPTS {
+            tracing::warn!(
+                attempt,
+                repetition_aborted = out.repetition_aborted,
+                empty_prose = candidate.trim().is_empty(),
+                "synopsis attempt failed or produced empty prose; retrying without <think>"
+            );
+            sampling.enable_thinking = false;
+            if out.repetition_aborted {
+                sampling.frequency_penalty = (sampling.frequency_penalty + 0.15).min(1.0);
+                sampling.repeat_penalty = (sampling.repeat_penalty + 0.05).min(1.25);
+            }
+            active_prompt = format!(
+                "{prompt}\n\n[중요] 내부 추론(<think>) 블록을 작성하지 말고, 즉시 한국어 시놉시스 본문(1. 배경 설정 ~ 5. 핵심 복선)만 바로 작성하세요."
+            );
+            continue;
+        }
+
+        clean_synopsis = candidate;
+    }
+
+    if clean_synopsis.trim().is_empty() {
+        if let Some(fallback) = best_fallback {
+            clean_synopsis = fallback;
+        }
+    }
 
     // Persist plain-text synopsis immediately so it is never lost.
-    let clean_synopsis = strip_markdown_formatting(&out.prose);
     let _ = ctx.storage.write_synopsis(&clean_synopsis, None)?;
-
-    if out.repetition_aborted {
-        ctx.events.emit(PipelineEvent::RepetitionWarning {
-            chapter_number: 0,
-            beat_order: 0,
-            reason: out
-                .abort_reason
-                .clone()
-                .unwrap_or_else(|| "streaming repetition watchdog triggered".to_string()),
-            retry_attempt: 1,
-        });
-    }
 
     if clean_synopsis.trim().is_empty() {
         return Err(CoreError::LlmStream(
@@ -1094,5 +1137,102 @@ mod tests {
         assert_eq!(parsed.initial_plot_threads.len(), 1);
         assert_eq!(parsed.initial_plot_threads[0].description, sentence);
         assert!(parsed.initial_plot_threads[0].title.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn generate_synopsis_recovers_when_first_attempt_spends_budget_on_thinking() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::mpsc;
+
+        struct ThinkingExhaustionMock {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for ThinkingExhaustionMock {
+            async fn generate_stream(
+                &self,
+                req: LlmRequest,
+                tx: mpsc::Sender<crate::llm::StreamChunk>,
+                _cancel: CancellationToken,
+            ) -> CoreResult<crate::llm::LlmResponseMeta> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                if idx == 0 {
+                    assert!(req.sampling.enable_thinking);
+                    // Simulate reasoning exceeding ceiling without emitting any prose.
+                    let _ = tx
+                        .send(crate::llm::StreamChunk {
+                            delta: "생각".repeat(20_000),
+                            is_reasoning: true,
+                        })
+                        .await;
+                } else {
+                    assert!(!req.sampling.enable_thinking);
+                    let _ = tx
+                        .send(crate::llm::StreamChunk {
+                            delta: "1. 배경 설정: 북부 성채.\n2. 인물 설정: 이안 - 수비대장\n3. 핵심 사건: 종탑 조사\n4. 시점(POV): 3인칭 제한\n5. 문체 가이드: 간결함\n6. 핵심 복선: 낡은 열쇠"
+                                .to_string(),
+                            is_reasoning: false,
+                        })
+                        .await;
+                }
+                Ok(crate::llm::LlmResponseMeta {
+                    model: req.model,
+                    finish_reason: "stop".to_string(),
+                    usage: None,
+                    elapsed_ms: 5,
+                    reasoning_text: String::new(),
+                })
+            }
+
+            async fn generate_json_raw(
+                &self,
+                _req: LlmRequest,
+                _schema_name: &str,
+                _json_schema: serde_json::Value,
+            ) -> CoreResult<(String, crate::llm::LlmResponseMeta)> {
+                unreachable!()
+            }
+
+            async fn health_check(&self) -> CoreResult<crate::llm::ProviderHealth> {
+                unreachable!()
+            }
+
+            async fn list_models(&self) -> CoreResult<Vec<crate::llm::ModelInfo>> {
+                unreachable!()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = ProjectStorage::new(tmp.path());
+        let db = Database::connect_in_memory().await.unwrap();
+        let prompts = PromptEngine::new();
+        let events = crate::events::EventBus::default();
+
+        let mut cfg = ProjectConfig::default_gemma4_31b("syn-recover", "시놉시스 복구");
+        let mut stages = cfg.model_profile.resolved_stage_configs();
+        stages.stage_2_synopsis.enable_thinking = true;
+        cfg.model_profile.stage_configs = Some(stages);
+
+        let project = create_project_workspace(&db, &storage, &cfg, "북부 성채", "한국어 소설")
+            .await
+            .unwrap();
+        let mock = ThinkingExhaustionMock {
+            calls: AtomicUsize::new(0),
+        };
+        let ctx = PipelineContext {
+            db: &db,
+            storage: &storage,
+            provider: &mock,
+            prompts: &prompts,
+            events: &events,
+        };
+
+        let updated = generate_synopsis(&ctx, project.id, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(updated.current_stage, ProjectStage::SynopsisReview);
+        assert!(updated.synopsis_text.contains("북부 성채"));
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 2);
     }
 }
