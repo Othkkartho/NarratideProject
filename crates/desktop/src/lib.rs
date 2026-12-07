@@ -84,7 +84,6 @@ pub fn run() {
             commands::run_draft,
             commands::run_full_auto,
             commands::cancel_active_task,
-            commands::run_overlap_audit,
             commands::run_proofread,
             commands::get_chapter_diff_view,
             commands::override_revision_patch,
