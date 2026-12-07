@@ -300,6 +300,7 @@ mod tests {
                     "pov": "3인칭",
                     "style_guide": "간결체",
                     "context_before": null,
+                    "overlap_findings": ["1편 <-> 2편 (유사도 0.42): 중복 서술"],
                     "chapter_number": 1,
                     "paragraphs": [{ "index": 1, "text": "그의 regret.", "hints": "영문 포함" }],
                     "context_after": null
@@ -308,6 +309,7 @@ mod tests {
             .unwrap();
         assert!(proof.contains("Preserve-First"));
         assert!(proof.contains("FOREIGN_SCRIPT"));
+        assert!(proof.contains("5단계 사전 중복·반복 검증 알림"));
     }
 
     #[test]

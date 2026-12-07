@@ -537,7 +537,7 @@ impl ModelProfile {
         p
     }
 
-    /// Returns the Stage 5A semantic overlap audit sampling preset.
+    /// Returns the Stage 5 semantic overlap & repetition audit sampling preset.
     pub fn sampling_for_stage5_audit(&self, context_limit: u32) -> SamplingPreset {
         let cfg = self.resolved_stage_configs().stage_5_review;
         let max_tok = Self::clamp_stage_max_tokens(cfg.max_tokens.min(1_536), context_limit);
@@ -549,7 +549,7 @@ impl ModelProfile {
         p
     }
 
-    /// Returns the Stage 5B surgical proofreading sampling preset.
+    /// Returns the Stage 5 minimal-invasive proofreading sampling preset.
     pub fn sampling_for_stage5_proofread(&self, context_limit: u32) -> SamplingPreset {
         let cfg = self.resolved_stage_configs().stage_5_review;
         let max_tok = Self::clamp_stage_max_tokens(cfg.max_tokens, context_limit);

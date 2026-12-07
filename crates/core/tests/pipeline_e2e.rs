@@ -18,9 +18,9 @@ use narratide_core::llm::{
 };
 use narratide_core::pipeline::auto::{run_full_auto_pipeline, FullAutoConfig};
 use narratide_core::pipeline::drafting::{draft_all_remaining, draft_chapter};
-use narratide_core::pipeline::overlap::{audit_project_overlaps, OverlapAuditOptions};
 use narratide_core::pipeline::proofread::{
-    proofread_all_chapters, proofread_chapter, ProofreadConfig,
+    proofread_all_chapters, proofread_all_chapters_with_audit_cancellable, proofread_chapter,
+    ProofreadConfig,
 };
 use narratide_core::pipeline::synopsis::{
     create_project_workspace, generate_synopsis, resolve_project_identity, sync_synopsis_from_file,
@@ -413,18 +413,23 @@ async fn full_five_stage_pipeline_e2e() {
     assert_eq!(arcs[0].start_chapter, 1);
     assert_eq!(arcs[0].end_chapter, 5);
 
-    // Stage 5A: Batch window (3 eps) + Slice compare overlap audit
-    let overlap_summary = audit_project_overlaps(&ctx, project.id, &OverlapAuditOptions::default())
-        .await
-        .unwrap();
+    // Stage 5: Unified proofreading (integrated overlap/repetition check + surgical revision)
+    let stage5_summary = proofread_all_chapters_with_audit_cancellable(
+        &ctx,
+        project.id,
+        &ProofreadConfig::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let overlap_summary = stage5_summary
+        .overlap_summary
+        .expect("Stage 5 must run integrated overlap audit by default");
     assert_eq!(overlap_summary.total_findings, 0);
     assert!(overlap_summary.foreign_script_hits >= 3); // Hanja + English + Japanese in ep 1
     assert!(overlap_summary.report_path.is_file());
 
-    // Stage 5B: Surgical proofreading across all chapters
-    let proof_summaries = proofread_all_chapters(&ctx, project.id, &ProofreadConfig::default())
-        .await
-        .unwrap();
+    let proof_summaries = stage5_summary.chapters;
     assert_eq!(proof_summaries.len(), 6);
 
     // Ep 1 must apply the FOREIGN_SCRIPT patch and leave 0 remaining foreign scripts.
@@ -689,13 +694,10 @@ async fn full_auto_respects_stage_range_and_skips_disabled_review_stages() {
     assert!(res_partial.exported_paths.is_empty());
     assert!(res_partial
         .skipped_stages
-        .contains(&"overlap_audit".to_string()));
-    assert!(res_partial
-        .skipped_stages
         .contains(&"proofread".to_string()));
     assert!(res_partial.skipped_stages.contains(&"export".to_string()));
 
-    // Part B: Run Stages 5..=6 with Stage 5 audit & proofread disabled -> exports drafts directly.
+    // Part B: Run Stages 5..=6 with Stage 5 proofread disabled -> exports drafts directly.
     let cfg_export_only = FullAutoConfig {
         start_stage: 5,
         end_stage: 6,
@@ -710,9 +712,6 @@ async fn full_auto_respects_stage_range_and_skips_disabled_review_stages() {
             .unwrap();
     assert_eq!(res_export.chapters_proofread, 0);
     assert_eq!(res_export.exported_paths.len(), 1);
-    assert!(res_export
-        .skipped_stages
-        .contains(&"overlap_audit".to_string()));
     assert!(res_export.skipped_stages.contains(&"proofread".to_string()));
     assert_eq!(
         db.get_project(project.id).await.unwrap().current_stage,
