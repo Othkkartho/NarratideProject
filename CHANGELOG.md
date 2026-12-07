@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.2] - 2026-12-07
+
+### Fixed
+- **Stage 2 Synopsis Thinking Ceiling & Empty-Prose Recovery (`crates/core`, `crates/desktop`)**:
+  - Replaced the inverted `max_reasoning_chars_ceiling` formula (which previously shrank to `1,681` chars when `enable_thinking = true`, aborting synopsis generation before prose output) with a `12,000..=36,000` char runaway safety cap and added `SamplingPreset::effective_completion_max_tokens` to allocate thinking headroom on top of `max_tokens`/`num_predict`.
+  - Added automatic Stage 2 retry (`MAX_SYNOPSIS_ATTEMPTS = 2`) in `generate_synopsis` that disables `<think>` on retry if the first attempt hits a reasoning ceiling/repetition abort or produces empty prose, and updated `generate_structured_cancellable` to disable thinking and omit empty assistant messages on retry.
+  - Formatted Stage 2 repetition warnings cleanly in Desktop UI instead of `#0-0`.
+- **LM Studio `reasoning_effort` Warning Compatibility (`crates/core/src/llm/openai_compat.rs`)**:
+  - Restricted top-level `reasoning_effort` (`"low"`/`"medium"`/`"high"`/`"none"`) to OpenAI reasoning-effort model families (`gpt-oss`, `o1`, `o3`, `o4`), omitting it for binary `'on'`/`'off'` local GGUF models (e.g. `Ornith-1.5-35B-A3B`) that rely on `chat_template_kwargs.enable_thinking`.
+
 ## [0.4.1] - 2026-12-07
 
 ### Fixed
