@@ -924,9 +924,11 @@ pub(crate) async fn probe_llm_environment_with_provider(
     user_fallback_ctx: u32,
     config_dir: &Path,
 ) -> anyhow::Result<LlmEnvironmentProbeDto> {
-    let mut models = provider.list_models().await?;
+    let mut models = provider.list_loaded_models().await?;
     if models.is_empty() {
-        anyhow::bail!("LLM 서버에 로드되거나 사용 가능한 모델이 없습니다.");
+        anyhow::bail!(
+            "현재 로드된 모델(state: \"loaded\")이 없습니다. LLM 서버에서 사용할 모델을 먼저 로드한 뒤 다시 감지해 주세요."
+        );
     }
 
     let available_models: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
@@ -939,7 +941,6 @@ pub(crate) async fn probe_llm_environment_with_provider(
                 .or_else(|| models.iter().find(|m| m.id.eq_ignore_ascii_case(needle)))
                 .map(|m| m.id.clone())
         })
-        .or_else(|| models.iter().find(|m| m.is_loaded).map(|m| m.id.clone()))
         .unwrap_or_else(|| models[0].id.clone());
 
     let fallback_ctx = user_fallback_ctx.max(2_048);
@@ -997,7 +998,7 @@ pub(crate) async fn probe_llm_environment_with_provider(
         ok: true,
         provider: kind,
         base_url: base_url.to_string(),
-        detail: format!("connected ({} models)", available_models.len()),
+        detail: format!("connected ({} loaded models)", available_models.len()),
         available_models,
         models,
         selected_model,
@@ -1635,6 +1636,7 @@ mod tests {
                     context_length: Some(32_768),
                     parameter_billions: Some(31.0),
                     parameter_source: Some(ParameterSizeSource::ModelIdParsed),
+                    state: Some("loaded".to_string()),
                     is_loaded: true,
                 }])
             }
@@ -1654,5 +1656,108 @@ mod tests {
         assert_eq!(probe.matching_profile_ids.len(), 2);
         assert_eq!(probe.context_limit, 32_768);
         let _ = Arc::new(probe);
+    }
+
+    #[tokio::test]
+    async fn probe_llm_environment_selects_state_loaded_model_and_rejects_all_unloaded() {
+        use tokio::sync::mpsc;
+
+        struct MixedStateProvider {
+            all_unloaded: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for MixedStateProvider {
+            async fn generate_stream(
+                &self,
+                _req: narratide_core::llm::LlmRequest,
+                _tx: mpsc::Sender<narratide_core::llm::StreamChunk>,
+                _cancel: CancellationToken,
+            ) -> narratide_core::error::CoreResult<narratide_core::llm::LlmResponseMeta>
+            {
+                unreachable!()
+            }
+
+            async fn generate_json_raw(
+                &self,
+                _req: narratide_core::llm::LlmRequest,
+                _schema_name: &str,
+                _json_schema: serde_json::Value,
+            ) -> narratide_core::error::CoreResult<(String, narratide_core::llm::LlmResponseMeta)>
+            {
+                unreachable!()
+            }
+
+            async fn health_check(&self) -> narratide_core::error::CoreResult<ProviderHealth> {
+                unreachable!()
+            }
+
+            async fn list_models(&self) -> narratide_core::error::CoreResult<Vec<ModelInfo>> {
+                if self.all_unloaded {
+                    return Ok(vec![ModelInfo {
+                        id: "gemma-4-31b-jang_4m-crack".to_string(),
+                        owned_by: Some("lmstudio".to_string()),
+                        context_length: None,
+                        parameter_billions: Some(31.0),
+                        parameter_source: Some(ParameterSizeSource::ModelIdParsed),
+                        state: Some("not-loaded".to_string()),
+                        is_loaded: false,
+                    }]);
+                }
+                Ok(vec![
+                    ModelInfo {
+                        id: "gemma-4-31b-jang_4m-crack".to_string(),
+                        owned_by: Some("lmstudio".to_string()),
+                        context_length: None,
+                        parameter_billions: Some(31.0),
+                        parameter_source: Some(ParameterSizeSource::ModelIdParsed),
+                        state: Some("not-loaded".to_string()),
+                        is_loaded: false,
+                    },
+                    ModelInfo {
+                        id: "qwen3-14b-it".to_string(),
+                        owned_by: Some("lmstudio".to_string()),
+                        context_length: Some(32_768),
+                        parameter_billions: Some(14.0),
+                        parameter_source: Some(ParameterSizeSource::ModelIdParsed),
+                        state: Some("loaded".to_string()),
+                        is_loaded: true,
+                    },
+                ])
+            }
+        }
+
+        let tmp = tempdir().unwrap();
+        let cfg_dir = tmp.path().join("config");
+
+        // Even if preferred_model is the unloaded gemma model, probe must select only state == "loaded".
+        let probe = probe_llm_environment_with_provider(
+            &MixedStateProvider {
+                all_unloaded: false,
+            },
+            LlmProviderKind::OpenAiCompat,
+            "http://127.0.0.1:1234/v1",
+            Some("gemma-4-31b-jang_4m-crack"),
+            24_576,
+            &cfg_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe.selected_model, "qwen3-14b-it");
+        assert_eq!(probe.available_models, vec!["qwen3-14b-it"]);
+        assert_eq!(probe.selected_profile_id, "small");
+
+        // When every model has state == "not-loaded", probe must fail.
+        let err = probe_llm_environment_with_provider(
+            &MixedStateProvider { all_unloaded: true },
+            LlmProviderKind::OpenAiCompat,
+            "http://127.0.0.1:1234/v1",
+            None,
+            24_576,
+            &cfg_dir,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("loaded"));
     }
 }

@@ -273,6 +273,7 @@ impl LlmProvider for MockNovelLlm {
                 context_length: Some(24_576),
                 parameter_billions: Some(31.0),
                 parameter_source: None,
+                state: Some("loaded".to_string()),
                 is_loaded: true,
             }],
             detail: "mock ok".to_string(),
@@ -286,6 +287,7 @@ impl LlmProvider for MockNovelLlm {
             context_length: Some(24_576),
             parameter_billions: Some(31.0),
             parameter_source: None,
+            state: Some("loaded".to_string()),
             is_loaded: true,
         }])
     }

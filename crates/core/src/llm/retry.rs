@@ -268,6 +268,10 @@ impl LlmProvider for RetryingProvider {
         self.inner.list_models().await
     }
 
+    async fn list_loaded_models(&self) -> CoreResult<Vec<ModelInfo>> {
+        self.inner.list_loaded_models().await
+    }
+
     fn retry_policy(&self) -> RetryPolicy {
         self.policy
     }

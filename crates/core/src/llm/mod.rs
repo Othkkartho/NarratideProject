@@ -149,7 +149,69 @@ pub struct ModelInfo {
     #[serde(default)]
     pub parameter_source: Option<ParameterSizeSource>,
     #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
     pub is_loaded: bool,
+}
+
+impl ModelInfo {
+    /// Returns `true` when this model is currently loaded into memory.
+    ///
+    /// When the server exposes an explicit `state` string (e.g. LM Studio
+    /// `"loaded"` vs `"not-loaded"`), only `"loaded"` (case-insensitive) counts
+    /// as loaded; otherwise falls back to `is_loaded`.
+    pub fn is_state_loaded(&self) -> bool {
+        if let Some(raw) = self
+            .state
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            raw.eq_ignore_ascii_case("loaded")
+        } else {
+            self.is_loaded
+        }
+    }
+}
+
+/// Filters server-reported models down to those whose `state` is `"loaded"`.
+///
+/// - If any model has `is_state_loaded() == true`, only those models are returned.
+/// - If the server explicitly reported `state` values on any model and none is `"loaded"`,
+///   returns a validation error instructing the user to load a model first.
+/// - If no model carries a `state` string (stateless servers like `llama-server` / `vLLM`),
+///   returns the full list unchanged.
+pub fn filter_loaded_models(models: &[ModelInfo]) -> CoreResult<Vec<ModelInfo>> {
+    if models.is_empty() {
+        return Err(CoreError::Validation(
+            "LLM 서버에 사용 가능한 모델이 없습니다. (No models available on LLM server.)"
+                .to_string(),
+        ));
+    }
+
+    let loaded: Vec<ModelInfo> = models
+        .iter()
+        .filter(|m| m.is_state_loaded())
+        .cloned()
+        .collect();
+    if !loaded.is_empty() {
+        return Ok(loaded);
+    }
+
+    let any_explicit_state = models.iter().any(|m| {
+        m.state
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    });
+    if any_explicit_state {
+        return Err(CoreError::Validation(
+            "현재 로드된 모델(state: \"loaded\")이 없습니다. LLM 서버에서 사용할 모델을 먼저 로드한 뒤 다시 감지해 주세요."
+                .to_string(),
+        ));
+    }
+
+    Ok(models.to_vec())
 }
 
 /// Resolved context limit and parameter size metadata for a single model.
@@ -318,6 +380,12 @@ pub trait LlmProvider: Send + Sync {
 
     /// Lists available models exposed by the external LLM server.
     async fn list_models(&self) -> CoreResult<Vec<ModelInfo>>;
+
+    /// Lists currently loaded models (`state == "loaded"` when reported by the server).
+    async fn list_loaded_models(&self) -> CoreResult<Vec<ModelInfo>> {
+        let models = self.list_models().await?;
+        filter_loaded_models(&models)
+    }
 
     /// Returns the active transient-error retry policy for this provider.
     fn retry_policy(&self) -> RetryPolicy {
@@ -831,6 +899,7 @@ mod tests {
                     context_length: self.reported,
                     parameter_billions: None,
                     parameter_source: None,
+                    state: None,
                     is_loaded: false,
                 }])
             }
@@ -919,5 +988,44 @@ mod tests {
         let (b6, s6) = resolve_param_billions_with_priority(None, None, "custom-jang_4m-a31b");
         assert_eq!(b6, None);
         assert_eq!(s6, None);
+    }
+
+    #[test]
+    fn filter_loaded_models_selects_only_state_loaded_and_errors_when_none_loaded() {
+        let mk = |id: &str, state: Option<&str>, is_loaded: bool| ModelInfo {
+            id: id.to_string(),
+            owned_by: Some("lmstudio".to_string()),
+            context_length: Some(32_768),
+            parameter_billions: Some(30.0),
+            parameter_source: Some(ParameterSizeSource::ModelIdParsed),
+            state: state.map(ToString::to_string),
+            is_loaded,
+        };
+
+        // Mixed states: keeps only state == "loaded" (case-insensitive)
+        let mixed = vec![
+            mk("unloaded-model", Some("not-loaded"), false),
+            mk("loaded-model", Some("Loaded"), true),
+            mk("still-loading", Some("loading"), false),
+        ];
+        let filtered = filter_loaded_models(&mixed).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "loaded-model");
+
+        // All explicitly not-loaded -> validation error
+        let none_loaded = vec![
+            mk("model-a", Some("not-loaded"), false),
+            mk("model-b", Some("unloaded"), false),
+        ];
+        assert!(matches!(
+            filter_loaded_models(&none_loaded),
+            Err(CoreError::Validation(_))
+        ));
+
+        // Stateless server (state == None) -> passes through
+        let stateless = vec![mk("llama-cpp-model", None, false)];
+        let passthrough = filter_loaded_models(&stateless).unwrap();
+        assert_eq!(passthrough.len(), 1);
+        assert_eq!(passthrough[0].id, "llama-cpp-model");
     }
 }

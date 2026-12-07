@@ -970,7 +970,8 @@ $("init-base-url").addEventListener("input", invalidateLlmVerification);
 async function probeLlmEnvironment(silent = false) {
   const provider = $("init-provider").value;
   const baseUrl = $("init-base-url").value.trim();
-  const preferredModel = $("init-model").value.trim() || null;
+  const allowEdit = Boolean(state.settings?.allow_edit_detected_model_info);
+  const preferredModel = allowEdit ? ($("init-model").value.trim() || null) : null;
   const userFallbackCtx = Number($("init-ctx-limit").value) || 24576;
 
   const pill = $("health-pill");
