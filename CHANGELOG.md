@@ -4,10 +4,14 @@
 
 ### Fixed
 - **Strict `"state": "loaded"` Model Auto-Detection (`crates/core`, `crates/desktop`, `crates/cli`)**:
-  - Updated `ModelInfo` and `LlmProvider::list_loaded_models` (`filter_loaded_models`) so auto-detection strictly filters models by `"state": "loaded"` (excluding `"not-loaded"`, `"unloaded"`, and embedding models) and reports a clear validation error when no model is loaded.
+  - Updated `ModelInfo` and `LlmProvider::list_loaded_models` (`filter_loaded_models`) so auto-detection strictly filters models by `"state": "loaded"` (excluding `"not-loaded"`, `"unloaded"`, and embedding models) and reports a clear error (`"로딩된 모델이 없습니다. 모델을 로딩한 후 다시 시도해 주세요."`) whenever zero models are loaded across model probe, context detection, and Doctor diagnostics.
   - Updated `OpenAiCompatProvider` to inspect `state` across both LM Studio `/api/v0/models` and `/v1/models`, suppress `max_context_length` for unloaded models, support `/api/v0`/`/api/v1` base URL origins, and prefer `"state": "loaded"` entries in `health_check()` and context detection.
   - Updated `OllamaProvider::list_loaded_models` to resolve actively loaded models from `/api/ps`.
   - Removed the hardcoded `#init-model` default in Desktop UI and ignored stale/unloaded `preferredModel` values unless manual editing is enabled, and made `narratide init --model` auto-detect the loaded model when omitted.
+
+### Added
+- **Post-Update Restart Confirmation Modal & Self-Restart (`crates/core`, `crates/desktop`)**:
+  - Added a post-update confirmation popup (`"재시작 하시겠습니까?"`) in App Settings that automatically spawns the newly updated binary (`restart_app` + `resolve_restart_executable` handling `.old` and `" (deleted)"` paths) and exits the old process when confirmed.
 
 ## [0.4.0] - 2026-12-07
 
