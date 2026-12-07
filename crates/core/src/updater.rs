@@ -383,6 +383,37 @@ pub fn cleanup_old_binaries() {
     }
 }
 
+/// Resolves the executable path to launch when restarting after an in-place update.
+///
+/// On Windows, `replace_binary` renames the active executable to `<name>.old` and
+/// writes the new executable to `<name>`. On Linux, `/proc/self/exe` can carry a
+/// `" (deleted)"` suffix after replacement. When the newly installed binary exists
+/// alongside those suffixes, this returns the updated executable path.
+pub fn resolve_restart_executable(current_exe: &Path) -> PathBuf {
+    let Some(parent) = current_exe.parent() else {
+        return current_exe.to_path_buf();
+    };
+    let Some(name) = current_exe.file_name().and_then(|s| s.to_str()) else {
+        return current_exe.to_path_buf();
+    };
+
+    if let Some(stripped) = name.strip_suffix(" (deleted)") {
+        let candidate = parent.join(stripped);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+
+    if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".old") {
+        let candidate = parent.join(&name[..name.len() - 4]);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+
+    current_exe.to_path_buf()
+}
+
 /// Removes `<known_binary>.old` files inside `dir` (best-effort).
 pub fn cleanup_old_binaries_in_dir(dir: &Path) {
     for name in KNOWN_BINARY_NAMES {
@@ -767,5 +798,22 @@ mod tests {
             cleanup_old_binaries_in_dir(&app_dir);
             assert!(!app_dir.join("narratide.exe.old").exists());
         }
+    }
+
+    #[test]
+    fn resolves_restart_executable_after_old_rename_and_deleted_suffix() {
+        let tmp = tempdir().unwrap();
+        let new_exe = tmp.path().join("narratide-desktop.exe");
+        let old_exe = tmp.path().join("narratide-desktop.exe.old");
+        fs::write(&new_exe, b"NEW").unwrap();
+        fs::write(&old_exe, b"OLD").unwrap();
+
+        assert_eq!(resolve_restart_executable(&old_exe), new_exe);
+        assert_eq!(resolve_restart_executable(&new_exe), new_exe);
+
+        let unix_new = tmp.path().join("narratide-desktop");
+        let unix_deleted = tmp.path().join("narratide-desktop (deleted)");
+        fs::write(&unix_new, b"NEW").unwrap();
+        assert_eq!(resolve_restart_executable(&unix_deleted), unix_new);
     }
 }

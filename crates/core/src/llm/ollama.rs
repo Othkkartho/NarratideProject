@@ -15,7 +15,7 @@ use crate::llm::thinking::{detect_json_runaway, strip_thinking_blocks, ThinkingS
 use crate::llm::{
     filter_loaded_models, resolve_effective_context_limit, resolve_param_billions_with_priority,
     ChatMessage, DetectedModelSpec, LlmProvider, LlmRequest, LlmResponseMeta, ModelInfo,
-    ParameterSizeSource, ProviderHealth, StreamChunk, TokenUsage,
+    ParameterSizeSource, ProviderHealth, StreamChunk, TokenUsage, NO_LOADED_MODEL_ERROR,
 };
 
 /// Ollama native HTTP API client.
@@ -610,7 +610,8 @@ impl LlmProvider for OllamaProvider {
 
     async fn health_check(&self) -> CoreResult<ProviderHealth> {
         let models = self.list_models().await?;
-        let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+        let loaded = filter_loaded_models(&models)?;
+        let ids: Vec<String> = loaded.iter().map(|m| m.id.clone()).collect();
         Ok(ProviderHealth {
             ok: true,
             provider: LlmProviderKind::Ollama,
@@ -664,37 +665,35 @@ impl LlmProvider for OllamaProvider {
     async fn list_loaded_models(&self) -> CoreResult<Vec<ModelInfo>> {
         let tags = self.list_models().await?;
         if let Some(ps_models) = self.fetch_ps_models().await {
-            if !ps_models.is_empty() {
-                let loaded = ps_models
-                    .into_iter()
-                    .map(|ps| {
-                        let cand = ps.name.trim();
-                        let cand_base = cand.strip_suffix(":latest").unwrap_or(cand);
-                        let tag_match = tags.iter().find(|t| {
-                            let tid = t.id.trim();
-                            let tid_base = tid.strip_suffix(":latest").unwrap_or(tid);
-                            tid.eq_ignore_ascii_case(cand)
-                                || tid_base.eq_ignore_ascii_case(cand_base)
-                        });
-                        let (parameter_billions, parameter_source) = tag_match
-                            .map(|t| (t.parameter_billions, t.parameter_source))
-                            .filter(|(b, _)| b.is_some())
-                            .unwrap_or_else(|| {
-                                resolve_param_billions_with_priority(None, None, cand)
-                            });
-                        ModelInfo {
-                            id: ps.name,
-                            owned_by: Some("ollama".to_string()),
-                            context_length: ps.context_length.filter(|&n| n > 0),
-                            parameter_billions,
-                            parameter_source,
-                            state: Some("loaded".to_string()),
-                            is_loaded: true,
-                        }
-                    })
-                    .collect();
-                return Ok(loaded);
+            if ps_models.is_empty() {
+                return Err(CoreError::Validation(NO_LOADED_MODEL_ERROR.to_string()));
             }
+            let loaded = ps_models
+                .into_iter()
+                .map(|ps| {
+                    let cand = ps.name.trim();
+                    let cand_base = cand.strip_suffix(":latest").unwrap_or(cand);
+                    let tag_match = tags.iter().find(|t| {
+                        let tid = t.id.trim();
+                        let tid_base = tid.strip_suffix(":latest").unwrap_or(tid);
+                        tid.eq_ignore_ascii_case(cand) || tid_base.eq_ignore_ascii_case(cand_base)
+                    });
+                    let (parameter_billions, parameter_source) = tag_match
+                        .map(|t| (t.parameter_billions, t.parameter_source))
+                        .filter(|(b, _)| b.is_some())
+                        .unwrap_or_else(|| resolve_param_billions_with_priority(None, None, cand));
+                    ModelInfo {
+                        id: ps.name,
+                        owned_by: Some("ollama".to_string()),
+                        context_length: ps.context_length.filter(|&n| n > 0),
+                        parameter_billions,
+                        parameter_source,
+                        state: Some("loaded".to_string()),
+                        is_loaded: true,
+                    }
+                })
+                .collect();
+            return Ok(loaded);
         }
         filter_loaded_models(&tags)
     }

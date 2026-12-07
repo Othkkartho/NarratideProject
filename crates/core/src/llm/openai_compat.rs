@@ -13,9 +13,9 @@ use crate::config::LlmProviderKind;
 use crate::error::{CoreError, CoreResult};
 use crate::llm::thinking::{detect_json_runaway, strip_thinking_blocks, ThinkingStreamSplitter};
 use crate::llm::{
-    resolve_effective_context_limit, resolve_param_billions_with_priority, ChatMessage,
-    DetectedModelSpec, LlmProvider, LlmRequest, LlmResponseMeta, ModelInfo, ParameterSizeSource,
-    ProviderHealth, StreamChunk, TokenUsage,
+    filter_loaded_models, resolve_effective_context_limit, resolve_param_billions_with_priority,
+    ChatMessage, DetectedModelSpec, LlmProvider, LlmRequest, LlmResponseMeta, ModelInfo,
+    ParameterSizeSource, ProviderHealth, StreamChunk, TokenUsage,
 };
 
 /// LM Studio / OpenAI-compatible HTTP client.
@@ -740,37 +740,26 @@ impl LlmProvider for OpenAiCompatProvider {
 
     async fn health_check(&self) -> CoreResult<ProviderHealth> {
         let models = self.list_models().await?;
+        let loaded = filter_loaded_models(&models)?;
+        let loaded_ids: Vec<String> = loaded.iter().map(|m| m.id.clone()).collect();
         let has_explicit_state = models.iter().any(|m| m.state.is_some());
-        if has_explicit_state {
-            let loaded_ids: Vec<String> = models
-                .iter()
-                .filter(|m| m.is_state_loaded())
-                .map(|m| m.id.clone())
-                .collect();
-            let detail = format!(
+        let detail = if has_explicit_state {
+            format!(
                 "connected ({} loaded / {} total models)",
                 loaded_ids.len(),
                 models.len()
-            );
-            Ok(ProviderHealth {
-                ok: true,
-                provider: LlmProviderKind::OpenAiCompat,
-                base_url: self.base_url.clone(),
-                available_models: loaded_ids,
-                models,
-                detail,
-            })
+            )
         } else {
-            let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
-            Ok(ProviderHealth {
-                ok: true,
-                provider: LlmProviderKind::OpenAiCompat,
-                base_url: self.base_url.clone(),
-                detail: format!("connected ({} models)", ids.len()),
-                available_models: ids,
-                models,
-            })
-        }
+            format!("connected ({} models)", loaded_ids.len())
+        };
+        Ok(ProviderHealth {
+            ok: true,
+            provider: LlmProviderKind::OpenAiCompat,
+            base_url: self.base_url.clone(),
+            available_models: loaded_ids,
+            models,
+            detail,
+        })
     }
 
     async fn list_models(&self) -> CoreResult<Vec<ModelInfo>> {
@@ -1444,7 +1433,7 @@ mod tests {
         let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr2 = listener2.local_addr().unwrap();
         tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..4 {
                 let Ok((mut sock, _)) = listener2.accept().await else {
                     break;
                 };
@@ -1464,10 +1453,14 @@ mod tests {
         });
 
         let p2 = OpenAiCompatProvider::new(format!("http://{addr2}/v1"), None).unwrap();
-        assert!(matches!(
-            p2.list_loaded_models().await,
-            Err(CoreError::Validation(_))
-        ));
+        match p2.list_loaded_models().await {
+            Err(CoreError::Validation(msg)) => assert!(msg.contains("로딩된 모델이 없습니다")),
+            other => panic!("expected no-loaded-model error, got {other:?}"),
+        }
+        match p2.health_check().await {
+            Err(CoreError::Validation(msg)) => assert!(msg.contains("로딩된 모델이 없습니다")),
+            other => panic!("expected health_check no-loaded-model error, got {other:?}"),
+        }
 
         // Case 3: /v1/models carries "state" directly while /api/v0/models returns 404
         let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();

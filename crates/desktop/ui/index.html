@@ -633,7 +633,7 @@
               <div class="grid-2">
                 <div>
                   <label data-i18n="label_current_version">Current Version</label>
-                  <input id="setting-current-version" type="text" value="v0.4.0" readonly />
+                  <input id="setting-current-version" type="text" value="v0.4.1" readonly />
                 </div>
                 <div>
                   <label data-i18n="label_github_repo">GitHub Repository (owner/repo)</label>
@@ -716,6 +716,18 @@
       </div>
       <div class="modal-footer">
         <button type="button" id="btn-mode-cancel" class="btn-secondary btn-sm" data-i18n="btn_close">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Post-Update Restart Confirmation Modal -->
+  <div id="restart-confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card" style="width: min(420px, 100%);">
+      <h3 data-i18n="restart_modal_title">Update Complete</h3>
+      <p id="restart-modal-desc" class="muted" style="font-size: 13.5px; line-height: 1.5; margin: 0;" data-i18n="restart_modal_prompt">Would you like to restart now?</p>
+      <div class="modal-footer" style="gap: 8px;">
+        <button type="button" id="btn-restart-cancel" class="btn-secondary btn-sm" data-i18n="btn_restart_later">Cancel</button>
+        <button type="button" id="btn-restart-confirm" class="btn-primary btn-sm" data-i18n="btn_restart_confirm">Confirm</button>
       </div>
     </div>
   </div>

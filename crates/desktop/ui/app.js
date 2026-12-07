@@ -56,6 +56,14 @@ function showToast(msg, isError = false) {
   setTimeout(() => bar.classList.add("hidden"), 6000);
 }
 
+function formatLlmError(err) {
+  const raw = String(err ?? "");
+  if (raw.includes("로딩된 모델이 없습니다") || raw.includes("No loaded model found")) {
+    return tr("err_no_loaded_model");
+  }
+  return raw;
+}
+
 function syncProjectActionButtons() {
   const noProj = !state.currentProjectDir;
   $("btn-open-project-folder").disabled = noProj;
@@ -872,6 +880,33 @@ async function checkForUpdates(silentIfUpToDate = false) {
 
 $("btn-check-update").addEventListener("click", () => checkForUpdates(false));
 
+function openRestartConfirmModal(newVersion) {
+  $("restart-modal-desc").textContent = tr("restart_modal_prompt", {
+    new_version: newVersion,
+  });
+  $("btn-restart-confirm").disabled = false;
+  $("btn-restart-cancel").disabled = false;
+  $("restart-confirm-modal").classList.remove("hidden");
+  $("btn-restart-confirm").focus();
+}
+
+$("btn-restart-cancel").addEventListener("click", () => {
+  $("restart-confirm-modal").classList.add("hidden");
+});
+
+$("btn-restart-confirm").addEventListener("click", async () => {
+  $("btn-restart-confirm").disabled = true;
+  $("btn-restart-cancel").disabled = true;
+  showToast(tr("toast_restarting"));
+  try {
+    await invoke("restart_app");
+  } catch (err) {
+    $("btn-restart-confirm").disabled = false;
+    $("btn-restart-cancel").disabled = false;
+    showToast(`${err}`, true);
+  }
+});
+
 $("btn-apply-update").addEventListener("click", async () => {
   if (!state.latestUpdateCheck || !state.latestUpdateCheck.update_available) return;
   $("btn-apply-update").disabled = true;
@@ -882,6 +917,9 @@ $("btn-apply-update").addEventListener("click", async () => {
       new_version: res.new_version,
     })}\n${(res.installed_files || []).join("\n")}`;
     showToast(tr("update_installed_msg", { new_version: res.new_version }));
+    if (res.updated || res.restart_required) {
+      openRestartConfirmModal(res.new_version);
+    }
   } catch (err) {
     $("btn-apply-update").disabled = false;
     $("update-status-box").textContent = `${err}`;
@@ -915,7 +953,11 @@ async function detectContextForCurrentModel(silent = false) {
   const baseUrl = $("init-base-url").value.trim();
   const model = $("init-model").value.trim();
   const fallback = Number($("init-ctx-limit").value) || 24576;
-  if (!baseUrl || !model) return;
+  if (!baseUrl) return;
+  if (!model) {
+    if (!silent) showToast(tr("err_no_loaded_model"), true);
+    return;
+  }
 
   try {
     const res = await invoke("resolve_model_context_limit", {
@@ -933,7 +975,7 @@ async function detectContextForCurrentModel(silent = false) {
     }
   } catch (err) {
     $("ctx-source-hint").textContent = tr("ctx_hint_fallback", { ctx: fallback });
-    if (!silent) showToast(`${err}`, true);
+    if (!silent) showToast(formatLlmError(err), true);
   }
 }
 
@@ -1018,13 +1060,14 @@ async function probeLlmEnvironment(silent = false) {
       showToast(tr("toast_llm_ok", { models: probe.available_models.join(", ") }));
     }
   } catch (err) {
+    const friendly = formatLlmError(err);
     state.llmVerified = false;
     state.lastProbe = null;
     pill.textContent = tr("health_err");
     pill.className = "pill pill-err";
-    $("create-verify-hint").textContent = tr("create_failed_hint", { reason: err });
+    $("create-verify-hint").textContent = tr("create_failed_hint", { reason: friendly });
     syncModelLockAndCreateButton();
-    if (!silent) showToast(`${err}`, true);
+    if (!silent) showToast(friendly, true);
   }
 }
 
@@ -1045,7 +1088,7 @@ async function runDoctor(provider, baseUrl) {
   } catch (err) {
     pill.textContent = tr("health_err");
     pill.className = "pill pill-err";
-    showToast(`${err}`, true);
+    showToast(formatLlmError(err), true);
   }
 }
 

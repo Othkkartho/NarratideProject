@@ -18,6 +18,7 @@ use narratide_core::genre::{GenreCatalog, GenreProfile};
 use narratide_core::llm::retry::RetryPolicy;
 use narratide_core::llm::{
     create_provider_with_retry, resolve_effective_context_limit, ContextLimitSource, LlmProvider,
+    NO_LOADED_MODEL_ERROR,
 };
 use narratide_core::logging::{install_panic_hook, log_error, ErrorFileLayer};
 use narratide_core::pipeline::auto::{run_full_auto_pipeline, FullAutoConfig};
@@ -498,9 +499,7 @@ async fn run() -> anyhow::Result<()> {
                 None => match probe_provider.list_loaded_models().await {
                     Ok(loaded) if !loaded.is_empty() => loaded[0].id.clone(),
                     Ok(_) if needs_live_llm => {
-                        bail!(
-                            "현재 로드된 모델(state: \"loaded\")이 없습니다. LLM 서버에서 사용할 모델을 먼저 로드한 뒤 다시 시도해 주세요."
-                        );
+                        bail!("{NO_LOADED_MODEL_ERROR}");
                     }
                     Err(err) if needs_live_llm => return Err(err.into()),
                     _ => "gemma-4-31b".to_string(),
@@ -969,7 +968,9 @@ async fn cmd_doctor(
     api_key: Option<String>,
 ) -> anyhow::Result<()> {
     let provider = create_provider_with_retry(kind, base_url, api_key, RetryPolicy::none())?;
-    let health = provider.health_check().await?;
+    let mut health = provider.health_check().await?;
+    let loaded = provider.list_loaded_models().await?;
+    health.available_models = loaded.iter().map(|m| m.id.clone()).collect();
     if settings.language == AppLanguage::En {
         println!("Connection : {}", if health.ok { "OK" } else { "FAILED" });
         println!("Provider   : {:?} ({})", health.provider, health.base_url);

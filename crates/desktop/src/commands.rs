@@ -19,7 +19,7 @@ use narratide_core::genre::{parse_glossary_entries, GenreCatalog, GenreProfile};
 use narratide_core::llm::retry::RetryPolicy;
 use narratide_core::llm::{
     create_provider_with_retry, resolve_effective_context_limit, ContextLimitSource, LlmProvider,
-    ModelInfo, ParameterSizeSource, ProviderHealth, ResolvedContextLimit,
+    ModelInfo, ParameterSizeSource, ProviderHealth, ResolvedContextLimit, NO_LOADED_MODEL_ERROR,
 };
 use narratide_core::logging::{default_log_dir, inspect_error_logs, log_error, ErrorLogSummary};
 use narratide_core::memory::budget::TokenEstimator;
@@ -42,7 +42,8 @@ use narratide_core::prompt::PromptEngine;
 use narratide_core::settings::{default_config_dir, resolve_workspace_dir, AppSettings};
 use narratide_core::storage::ProjectStorage;
 use narratide_core::updater::{
-    check_for_update, download_and_apply_update, UpdateCheckResult, UpdateInstallResult,
+    check_for_update, download_and_apply_update, resolve_restart_executable, UpdateCheckResult,
+    UpdateInstallResult,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -392,6 +393,30 @@ pub async fn apply_app_update(check: UpdateCheckResult) -> Result<UpdateInstallR
 }
 
 #[tauri::command]
+pub fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
+    let current = std::env::current_exe().map_err(|e| map_cmd_err("restart_app", e))?;
+    let target_exe = resolve_restart_executable(&current);
+    if !target_exe.is_file() {
+        return Err(map_cmd_err(
+            "restart_app",
+            format!("restart executable not found: {}", target_exe.display()),
+        ));
+    }
+
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    std::process::Command::new(&target_exe)
+        .args(&args)
+        .spawn()
+        .map_err(|e| map_cmd_err("restart_app", e))?;
+
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        app.exit(0);
+    });
+    Ok(())
+}
+
+#[tauri::command]
 pub fn list_genres() -> Result<Vec<GenreProfile>, String> {
     list_genres_inner(&default_config_dir()).map_err(|e| map_cmd_err("list_genres", e))
 }
@@ -445,9 +470,16 @@ pub async fn check_llm_health(
 ) -> Result<ProviderHealth, String> {
     let p = create_provider_with_retry(provider, base_url, api_key, RetryPolicy::none())
         .map_err(|e| map_cmd_err("check_llm_health", e))?;
-    p.health_check()
+    let mut health = p
+        .health_check()
         .await
-        .map_err(|e| map_cmd_err("check_llm_health", e))
+        .map_err(|e| map_cmd_err("check_llm_health", e))?;
+    let loaded = p
+        .list_loaded_models()
+        .await
+        .map_err(|e| map_cmd_err("check_llm_health", e))?;
+    health.available_models = loaded.iter().map(|m| m.id.clone()).collect();
+    Ok(health)
 }
 
 #[tauri::command]
@@ -926,9 +958,7 @@ pub(crate) async fn probe_llm_environment_with_provider(
 ) -> anyhow::Result<LlmEnvironmentProbeDto> {
     let mut models = provider.list_loaded_models().await?;
     if models.is_empty() {
-        anyhow::bail!(
-            "현재 로드된 모델(state: \"loaded\")이 없습니다. LLM 서버에서 사용할 모델을 먼저 로드한 뒤 다시 감지해 주세요."
-        );
+        anyhow::bail!("{NO_LOADED_MODEL_ERROR}");
     }
 
     let available_models: Vec<String> = models.iter().map(|m| m.id.clone()).collect();

@@ -53,6 +53,7 @@ pub fn run() {
             commands::list_error_logs,
             commands::check_app_update,
             commands::apply_app_update,
+            commands::restart_app,
             commands::open_project_folder,
             commands::open_genres_folder,
             commands::open_glossaries_folder,

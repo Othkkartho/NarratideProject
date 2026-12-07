@@ -174,19 +174,19 @@ impl ModelInfo {
     }
 }
 
+/// Error message returned when checking models finds zero currently loaded models.
+pub const NO_LOADED_MODEL_ERROR: &str = "로딩된 모델이 없습니다. 모델을 로딩한 후 다시 시도해 주세요. (No loaded model found. Please load a model and try again.)";
+
 /// Filters server-reported models down to those whose `state` is `"loaded"`.
 ///
 /// - If any model has `is_state_loaded() == true`, only those models are returned.
-/// - If the server explicitly reported `state` values on any model and none is `"loaded"`,
-///   returns a validation error instructing the user to load a model first.
+/// - If `models` is empty or the server explicitly reported `state` values on any model
+///   and none is `"loaded"`, returns a validation error instructing the user to load a model first.
 /// - If no model carries a `state` string (stateless servers like `llama-server` / `vLLM`),
 ///   returns the full list unchanged.
 pub fn filter_loaded_models(models: &[ModelInfo]) -> CoreResult<Vec<ModelInfo>> {
     if models.is_empty() {
-        return Err(CoreError::Validation(
-            "LLM 서버에 사용 가능한 모델이 없습니다. (No models available on LLM server.)"
-                .to_string(),
-        ));
+        return Err(CoreError::Validation(NO_LOADED_MODEL_ERROR.to_string()));
     }
 
     let loaded: Vec<ModelInfo> = models
@@ -205,10 +205,7 @@ pub fn filter_loaded_models(models: &[ModelInfo]) -> CoreResult<Vec<ModelInfo>> 
             .is_some_and(|s| !s.is_empty())
     });
     if any_explicit_state {
-        return Err(CoreError::Validation(
-            "현재 로드된 모델(state: \"loaded\")이 없습니다. LLM 서버에서 사용할 모델을 먼저 로드한 뒤 다시 감지해 주세요."
-                .to_string(),
-        ));
+        return Err(CoreError::Validation(NO_LOADED_MODEL_ERROR.to_string()));
     }
 
     Ok(models.to_vec())
@@ -1012,15 +1009,21 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, "loaded-model");
 
+        // Empty list -> validation error
+        match filter_loaded_models(&[]) {
+            Err(CoreError::Validation(msg)) => assert!(msg.contains("로딩된 모델이 없습니다")),
+            other => panic!("expected empty-models validation error, got {other:?}"),
+        }
+
         // All explicitly not-loaded -> validation error
         let none_loaded = vec![
             mk("model-a", Some("not-loaded"), false),
             mk("model-b", Some("unloaded"), false),
         ];
-        assert!(matches!(
-            filter_loaded_models(&none_loaded),
-            Err(CoreError::Validation(_))
-        ));
+        match filter_loaded_models(&none_loaded) {
+            Err(CoreError::Validation(msg)) => assert!(msg.contains("로딩된 모델이 없습니다")),
+            other => panic!("expected unloaded validation error, got {other:?}"),
+        }
 
         // Stateless server (state == None) -> passes through
         let stateless = vec![mk("llama-cpp-model", None, false)];
